@@ -21,6 +21,7 @@ from typing import Any
 from .agent import Agent, ApprovalDecision, ApprovalGate, Budget, Mode, Planner, ToolRegistry
 from .agent.builtins import register_builtins
 from .agent.conversation import Conversation
+from .agent.coordinator import Coordinator, CoordinatorResult, Unit
 from .agent.loop import AgentResult
 from .agent.planner import Phase, methodology_for
 from .browser.engine import BrowserEngine
@@ -314,6 +315,40 @@ class EngineSession:
             error = result.error or ("interrupted" if result.reason == "cancelled" else "")
             self.transcript.add("answer", text=result.final or "", error=error, tokens=result.tokens,
                                 cost=round(self.agent.budget.total_cost - cost_before, 6))
+            self.save_state()
+            return result
+
+    def run_parallel(self, goal_template: str, *, targets: list[str] | None = None,
+                     max_workers: int = 4, max_concurrent_per_host: int = 1) -> CoordinatorResult:
+        """Split recon/detection across one worker agent per target, run them
+        concurrently, then return each worker's `AgentResult` keyed by host.
+
+        `goal_template` gets `.format(target=host)` applied per worker, e.g.
+        `"map {target} and check it for injection"`. Verified findings land in
+        the same shared `FindingsPipeline` as a normal `chat()` turn — nothing
+        extra to merge, and `/findings` or `generate_report()` see everything
+        once this returns. Blocking, like `chat()`; run it off the UI thread.
+        """
+        with self._turn_lock:
+            state = self.ready()
+            if not state.ok:
+                raise RuntimeError(state.message)
+            hosts = targets if targets is not None else self.targets
+            if not hosts:
+                raise ValueError("no targets to split across workers — set scope first (/scope)")
+            self._brief = self._long_term_brief()
+            self.audit.record("coordinator.start", targets=hosts, max_workers=max_workers)
+            coordinator = Coordinator(
+                provider=self._provider or self._build_provider(), registry=self.registry,
+                config=self.config, ctx=self.ctx, gate=self.agent.gate, domain=self.planner.domain,
+                prompt_context=self._prompt_context, max_workers=max_workers,
+                max_concurrent_per_host=max_concurrent_per_host,
+            )
+            units = [Unit(label=h, targets=[h], goal=goal_template.format(target=h)) for h in hosts]
+            result = coordinator.run(units)
+            self.turns += len(units)
+            self.audit.record("coordinator.finish", ok=result.ok, failed=result.failed,
+                              elapsed=result.elapsed)
             self.save_state()
             return result
 

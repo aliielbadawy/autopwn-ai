@@ -4,6 +4,7 @@ Only verified findings are reportable.
 from __future__ import annotations
 
 import hashlib
+import threading
 from dataclasses import dataclass
 
 from ..core.findings import Evidence, Finding, Severity, SeverityInfo, Status, Target
@@ -48,25 +49,30 @@ class _Item:
 
 
 class FindingsPipeline:
-    """Dedups candidates into findings and runs verification to promote them."""
+    """Dedups candidates into findings and runs verification to promote them.
+
+    Safe to share across concurrent workers (e.g. parallel recon/detection
+    agents): all access to the shared dedup table goes through `_lock`."""
 
     def __init__(self, ctx=None):
         self.ctx = ctx
         self._items: dict[tuple, _Item] = {}        # dedup_key -> item
+        self._lock = threading.RLock()
 
     def add(self, candidate: Candidate) -> Finding:
         if candidate.class_id not in VULN_CLASSES:
             raise KeyError(f"unknown vuln class: {candidate.class_id}")
         key = candidate.dedup_key()
-        existing = self._items.get(key)
-        if existing is not None:
-            # keep the higher-confidence evidence; don't duplicate
-            if candidate.confidence > existing.candidate.confidence:
-                existing.candidate = candidate
-                existing.finding.confidence = candidate.confidence
-            return existing.finding
-        finding = make_finding(candidate)
-        self._items[key] = _Item(finding, candidate)
+        with self._lock:
+            existing = self._items.get(key)
+            if existing is not None:
+                # keep the higher-confidence evidence; don't duplicate
+                if candidate.confidence > existing.candidate.confidence:
+                    existing.candidate = candidate
+                    existing.finding.confidence = candidate.confidence
+                return existing.finding
+            finding = make_finding(candidate)
+            self._items[key] = _Item(finding, candidate)
         self._persist(finding)
         return finding
 
@@ -77,7 +83,9 @@ class FindingsPipeline:
         """Run the safe verifier over every still-suspected item. Returns the
         findings newly promoted to VERIFIED."""
         promoted: list[Finding] = []
-        for item in self._items.values():
+        with self._lock:
+            items = list(self._items.values())
+        for item in items:
             if item.finding.status is Status.VERIFIED:
                 continue
             res: VerifyResult = verifier.verify(item.candidate)
@@ -104,7 +112,8 @@ class FindingsPipeline:
         self._persist(f)
 
     def all(self) -> list[Finding]:
-        return [i.finding for i in self._items.values()]
+        with self._lock:
+            return [i.finding for i in self._items.values()]
 
     def suspected(self) -> list[Finding]:
         return [f for f in self.all() if f.status is Status.SUSPECTED]
@@ -125,7 +134,8 @@ class FindingsPipeline:
             cand = Candidate(class_id, host=f.target.host, url=f.target.url or "",
                              param=f.target.param or "", confidence=f.confidence,
                              method="manual", note=f.safe_poc)
-            self._items[cand.dedup_key()] = _Item(f, cand)
+            with self._lock:
+                self._items[cand.dedup_key()] = _Item(f, cand)
 
     def _persist(self, finding: Finding) -> None:
         if self.ctx is not None:

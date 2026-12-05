@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -33,9 +34,14 @@ class Acknowledgement:
 
 @dataclass
 class AuditLog:
+    """Hash-chained, append-only. `record`/`acknowledge` are safe to call from
+    multiple threads (e.g. parallel worker agents): the chain mutation and the
+    file append happen under `_lock`, so entries from concurrent callers never
+    interleave or race on `_prev`."""
     path: Path
     _prev: str = _GENESIS
     _count: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     @classmethod
     def open(cls, path: str | Path) -> AuditLog:
@@ -55,15 +61,16 @@ class AuditLog:
 
     def record(self, action: str, **fields) -> dict:
         """Append one hash-chained entry. Returns the written record."""
-        body = {"seq": self._count, "ts": round(time.time(), 3), "action": action, **fields}
-        payload = json.dumps(body, sort_keys=True, default=str)
-        digest = _hash(self._prev, payload)
-        rec = {**body, "prev": self._prev, "hash": digest}
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
-        self._prev = digest
-        self._count += 1
-        return rec
+        with self._lock:
+            body = {"seq": self._count, "ts": round(time.time(), 3), "action": action, **fields}
+            payload = json.dumps(body, sort_keys=True, default=str)
+            digest = _hash(self._prev, payload)
+            rec = {**body, "prev": self._prev, "hash": digest}
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+            self._prev = digest
+            self._count += 1
+            return rec
 
     def acknowledge(self, ack: Acknowledgement) -> dict:
         return self.record("authorization", **ack.as_entry())

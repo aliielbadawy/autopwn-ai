@@ -30,6 +30,7 @@ dependencies = [
     "mcp>=1.0",
     "tenacity>=8",          # LiteLLM retries (429 / 5xx / network)
     "playwright>=1.40",     # the real browser behind the browser_* tools
+    "cvss>=3.4",            # CVSS v4.0 scoring (v3.1 is implemented in autopwn.risk)
 ]
 
 [project.optional-dependencies]

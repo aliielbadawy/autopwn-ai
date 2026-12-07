@@ -42,6 +42,7 @@ from .memory.brief import long_term_brief
 from .recon import TargetModel, register_recon_tools
 from .recon.scanners import register_scanner_tools
 from .report import ReportBuilder, ReportMeta, register_report_tools
+from .risk import AssetInventory
 from .settings import CredentialStore, Settings, data_dir, mask
 from .transcript import TRANSCRIPT_FILE, ExportMeta, Transcript, entries_from_messages, read_entries
 from .transcript import export as export_transcript
@@ -150,7 +151,8 @@ class EngineSession:
         register_detection_tools(self.registry, ctx=ctx, pipeline=self.pipeline,
                                  verifier=self.verifier, coverage=self.coverage,
                                  target_model=self.target_model, redactor=self.redactor)
-        register_report_tools(self.registry, ctx=ctx, pipeline=self.pipeline)
+        self.assets = self._load_assets()
+        register_report_tools(self.registry, ctx=ctx, pipeline=self.pipeline, assets=self.assets)
         register_memory_tools(self.registry, ctx=ctx, memory=self.memory, kb=self.kb)
         self.mcp = MCPManager(self.registry, log_dir=ctx.run_dir)
         register_workflows(self.registry, ctx=ctx)
@@ -465,13 +467,23 @@ class EngineSession:
     def compact(self) -> bool:
         return self.agent.conversation.maybe_compact(force=True)
 
+    def _load_assets(self) -> AssetInventory:
+        """Stage-7 asset inventory from `[risk]` config (defaults if unset or unreadable)."""
+        r = self.config.risk
+        base = self.config.source.parent if self.config.source else None
+        try:
+            return AssetInventory.from_settings(r.assets_file, r.default_criticality, base)
+        except (OSError, ValueError, KeyError) as e:
+            self.ctx.logger.warning("risk.assets", error=f"{type(e).__name__}: {e}")
+            return AssetInventory()
+
     def generate_report(self, formats: list[str], style: str = "technical") -> dict:
         verified = self.pipeline.reportable()
         if not verified:
             return {"_error": "no verified findings yet — nothing to report"}
         meta = ReportMeta(run_id=self.ctx.run_id, goal=self.title or self.ctx.goal,
                           targets=self.targets, profile=self.config.run.profile)
-        results = ReportBuilder(self.ctx.run_dir / "reports").build(
+        results = ReportBuilder(self.ctx.run_dir / "reports", assets=self.assets).build(
             verified, meta, formats=formats, style=style,
             suspected_count=len(self.pipeline.suspected()))
         self.audit.record("report", formats=formats, style=style, findings=len(verified))

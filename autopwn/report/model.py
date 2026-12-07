@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 from .. import __version__
 from ..core.findings import Finding, Severity
+from ..risk import RiskItem, summarize
 
 # severity → priority label + sort rank
 _PRIORITY = {
@@ -45,6 +46,17 @@ class ReportData:
     findings: list[Finding]                       # VERIFIED, severity-sorted
     style: str = "technical"                      # technical | executive
     suspected_count: int = 0                      # for transparency in the summary
+    risk: dict[str, RiskItem] = field(default_factory=dict)   # Stage 7: finding id -> assessment
+
+    @property
+    def risk_counts(self) -> dict[str, int]:
+        """Findings per Stage-7 risk level (empty when no risk assessment was run)."""
+        return summarize(self.risk.values()) if self.risk else {}
+
+    def priority_for(self, f: Finding) -> str:
+        """Risk-based priority when assessed, else the CVSS-severity priority."""
+        r = self.risk.get(f.id)
+        return r.priority if r else priority_of(f)
 
     @property
     def counts(self) -> dict[str, int]:
@@ -77,15 +89,25 @@ class ReportData:
         rows = []
         for f in self.findings:
             d = f.to_dict()
-            d["priority"] = priority_of(f)
+            d["priority"] = self.priority_for(f)
+            if f.id in self.risk:
+                d["risk"] = self.risk[f.id].to_dict()
             rows.append(d)
         return rows
 
 
 def build_report_data(findings: list[Finding], meta: ReportMeta, *,
-                      style: str = "technical", suspected_count: int = 0) -> ReportData:
-    """Sort verified findings by CVSS (desc) and wrap with metadata."""
+                      style: str = "technical", suspected_count: int = 0,
+                      risk: list[RiskItem] | None = None) -> ReportData:
+    """Wrap verified findings with metadata. Sorted by CVSS (desc), or - when a
+    Stage-7 risk assessment is supplied - by risk rank (fix-first order)."""
     verified = [f for f in findings if f.is_reportable]
-    verified.sort(key=lambda f: f.severity.cvss_score, reverse=True)
+    by_id = {r.finding_id: r for r in (risk or [])}
+    if by_id:
+        # assessed findings in rank order; any unassessed ones after, by CVSS
+        verified.sort(key=lambda f: (by_id[f.id].rank if f.id in by_id else len(by_id) + 1,
+                                     -f.severity.cvss_score))
+    else:
+        verified.sort(key=lambda f: f.severity.cvss_score, reverse=True)
     return ReportData(meta=meta, findings=verified, style=style,
-                      suspected_count=suspected_count)
+                      suspected_count=suspected_count, risk=by_id)

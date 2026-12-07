@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Stage 7 — risk assessment and prioritization** (`autopwn/risk`, `docs/RISK_ASSESSMENT.md`):
+  CVSS v3.1 (native) and v4.0 scoring, weighted risk `CVSS × asset criticality × exposure`
+  with documented scales, an explainable rule engine (floors / caps / boosts), and a
+  deterministic fix-first ranking with Critical / High / Medium / Low levels. Reports now
+  list findings in risk order and show the arithmetic and any rule that fired. New
+  `[risk]` config section (`assets_file`, `default_criticality`); new dependency `cvss`.
+
 ## 0.1.0
 
 First public release.

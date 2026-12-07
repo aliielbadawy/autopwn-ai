@@ -9,7 +9,7 @@ from .builder import ReportBuilder
 from .model import ReportMeta
 
 
-def register_report_tools(registry: ToolRegistry, *, ctx=None, pipeline) -> None:
+def register_report_tools(registry: ToolRegistry, *, ctx=None, pipeline, assets=None) -> None:
 
     def _meta() -> ReportMeta:
         if ctx is not None:
@@ -28,7 +28,7 @@ def register_report_tools(registry: ToolRegistry, *, ctx=None, pipeline) -> None
                                    suspected=len(pipeline.suspected()))
 
         out_dir = (ctx.run_dir / "reports") if ctx is not None else Path("reports")
-        builder = ReportBuilder(out_dir)
+        builder = ReportBuilder(out_dir, assets=assets)
         results = builder.build(verified, _meta(), formats=formats, style=style,
                                 suspected_count=len(pipeline.suspected()))
 

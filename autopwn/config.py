@@ -82,6 +82,13 @@ class RunConfig:
 
 
 @dataclass
+class RiskConfig:
+    """Stage 7 (risk assessment): where the operator's asset facts live."""
+    assets_file: str = ""                  # .toml / .json inventory (see docs/RISK_ASSESSMENT.md)
+    default_criticality: str = "medium"    # criticality of hosts the inventory does not mention
+
+
+@dataclass
 class LoggingConfig:
     level: str = "info"                    # debug | info | warning | error
     json: bool = True                      # write events.jsonl (structured)
@@ -94,6 +101,7 @@ class Config:
     run: RunConfig = field(default_factory=RunConfig)
     scope: ScopeConfig = field(default_factory=ScopeConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
+    risk: RiskConfig = field(default_factory=RiskConfig)
     profiles: dict[str, ProfileConfig] = field(default_factory=dict)
     # MCP servers declared in config.toml as [[mcp.servers]] tables
     # (name, command, args, env, trusted, enabled). Merged with the app's own list.
@@ -164,6 +172,7 @@ def load_config(explicit: str | os.PathLike | None = None) -> Config:
         run=_coerce(RunConfig, raw.get("run", {}), _where="run"),
         scope=_coerce(ScopeConfig, raw.get("scope", {}), _where="scope"),
         logging=_coerce(LoggingConfig, raw.get("logging", {}), _where="logging"),
+        risk=_coerce(RiskConfig, raw.get("risk", {}), _where="risk"),
         profiles={},
         source=path,
     )

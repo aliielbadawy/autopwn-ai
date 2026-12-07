@@ -25,6 +25,7 @@ def to_json(data: ReportData, *, indent: int = 2) -> str:
             "total": data.total,
             "top_severity": data.top_severity,
             "by_severity": data.counts,
+            "by_risk": data.risk_counts,
             "by_owasp": data.by_owasp,
             "suspected_not_reported": data.suspected_count,
         },
@@ -54,21 +55,47 @@ def to_markdown(data: ReportData) -> str:
         L.append(f"_({data.suspected_count} suspected item(s) could not be safely "
                  f"verified and are intentionally excluded — the false-positive filter.)_")
     L.append("")
-    L.append("| # | Priority | Severity | CVSS | Finding | Location |")
-    L.append("|---|---|---|---|---|---|")
+    if data.risk:
+        rc = data.risk_counts
+        L.append(f"**Risk ranking** (CVSS x asset criticality x exposure): {rc['critical']} critical · "
+                 f"{rc['high']} high · {rc['medium']} medium · {rc['low']} low.")
+        L.append("")
+        L.append("| # | Priority | Risk | Score | CVSS | Finding | Location |")
+        L.append("|---|---|---|---|---|---|---|")
+    else:
+        L.append("| # | Priority | Severity | CVSS | Finding | Location |")
+        L.append("|---|---|---|---|---|---|")
     for i, f in enumerate(data.findings, 1):
         where = f.target.url or f.target.host
         if f.target.param:
             where += f" (`{f.target.param}`)"
-        L.append(f"| {i} | {priority_of(f)} | {f.severity.rating.value} | "
-                 f"{f.severity.cvss_score} | {f.title} | {where} |")
+        r = data.risk.get(f.id)
+        if r:
+            L.append(f"| {i} | {r.priority} | {r.level.value} | {r.risk_score} | "
+                     f"{r.cvss_score} | {f.title} | {where} |")
+        else:
+            L.append(f"| {i} | {priority_of(f)} | {f.severity.rating.value} | "
+                     f"{f.severity.cvss_score} | {f.title} | {where} |")
     L.append("")
     L.append("## Findings")
     for i, f in enumerate(data.findings, 1):
         L.append("")
-        L.append(f"### {i}. {f.title}  — {f.severity.rating.value.upper()} "
-                 f"(CVSS {f.severity.cvss_score}, {priority_of(f)})")
+        r = data.risk.get(f.id)
+        if r:
+            L.append(f"### {i}. {f.title}  — {r.level.value.upper()} "
+                     f"(risk {r.risk_score}, CVSS {r.cvss_score}, {r.priority})")
+        else:
+            L.append(f"### {i}. {f.title}  — {f.severity.rating.value.upper()} "
+                     f"(CVSS {f.severity.cvss_score}, {priority_of(f)})")
         L.append("")
+        if r:
+            L.append(f"- **Risk:** {r.cvss_score} (CVSS {r.cvss_version or 'n/a'}) x {r.criticality_factor} "
+                     f"({r.criticality} asset) x {r.exposure_factor} ({r.exposure}) = **{r.risk_score}**")
+            for h in r.rules:
+                L.append(f"- **Prioritization rule:** {h.rule_id} — {h.before.value} → {h.after.value}")
+            if r.cvss_mismatch:
+                L.append(f"- **Note:** stored CVSS {r.cvss_stored} differs from its vector; "
+                         f"scored from the vector ({r.cvss_score}).")
         L.append(f"- **Target:** {f.target.url or f.target.host}"
                  + (f" · param `{f.target.param}`" if f.target.param else ""))
         meta_bits = [b for b in (f.owasp, f.cwe) if b]

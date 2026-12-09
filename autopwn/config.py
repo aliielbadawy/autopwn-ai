@@ -30,6 +30,13 @@ class LLMConfig:
     max_tokens: int = 4096
     timeout: int = 120
     retries: int = 2                       # transient-error retries (429/5xx/network)
+    # Pacing for low-quota keys (e.g. Gemini free tier: 5 requests/minute).
+    # min_interval: seconds to keep between model requests (0 = no pacing).
+    # rate_limit_waits: after a 429, wait (the provider's retry hint, or a backoff)
+    # and try again this many times before the turn fails. Daily quotas fail fast.
+    min_interval: float = 0.0
+    rate_limit_waits: int = 4
+    rate_limit_max_wait: float = 90.0      # cap on a single wait, in seconds
     # Tool-calling is mandatory for the agent; the startup gate enforces this.
     require_tool_calling: bool = True
     # A key supplied at runtime from the local credential store (the TUI's
@@ -201,6 +208,11 @@ def apply_env_overrides(cfg: Config) -> None:
         cfg.llm.model = v
     if v := os.environ.get("AUTOPWN_API_BASE"):
         cfg.llm.api_base = v
+    if v := os.environ.get("AUTOPWN_LLM_MIN_INTERVAL"):
+        try:
+            cfg.llm.min_interval = max(0.0, float(v))
+        except ValueError:
+            raise ConfigError(f"AUTOPWN_LLM_MIN_INTERVAL must be a number of seconds, got {v!r}") from None
     if v := os.environ.get("AUTOPWN_PROFILE"):
         cfg.run.profile = v
     if v := os.environ.get("AUTOPWN_RUN_ROOT"):

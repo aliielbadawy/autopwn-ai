@@ -3,12 +3,42 @@ once against this interface whatever provider is behind it.
 """
 from __future__ import annotations
 
+import re
+import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
 from ..config import LLMConfig
 from .catalog import litellm_model, provider_of
+
+# Last request time per model, shared by every provider instance in the process,
+# so min_interval holds even when the agent builds more than one provider.
+_LAST_REQUEST: dict[str, float] = {}
+_PACE_LOCK = threading.Lock()
+
+
+def _is_rate_limit(e: Exception) -> bool:
+    return type(e).__name__ == "RateLimitError"
+
+
+def is_daily_quota(e: Exception) -> bool:
+    """A per-day quota won't clear by waiting a minute — don't retry it."""
+    low = str(e).lower()
+    return "perday" in low or "per day" in low or "requests per day" in low or "daily" in low
+
+
+def retry_hint_seconds(e: Exception) -> float | None:
+    """The provider's own 'retry after' hint, if the error carries one
+    (Gemini: "retryDelay": "33s" or "Please retry in 33.2s")."""
+    text = str(e)
+    for pattern in (r'retryDelay"?\s*[:=]\s*"?(\d+(?:\.\d+)?)s',
+                    r'retry in (\d+(?:\.\d+)?)\s*s',
+                    r'retry[- ]after"?\s*[:=]?\s*"?(\d+(?:\.\d+)?)'):
+        if m := re.search(pattern, text, re.IGNORECASE):
+            return float(m.group(1))
+    return None
 
 
 class LLMError(Exception):
@@ -143,6 +173,8 @@ class LLMProvider:
         # (CLI help, tests that don't touch the LLM, etc.).
         import litellm  # noqa: F401
         self._litellm = litellm
+        self._sleep = time.sleep            # injectable for tests
+        self._clock = time.monotonic
         litellm.drop_params = True          # ignore params a given provider doesn't support
         if hasattr(litellm, "suppress_debug_info"):
             litellm.suppress_debug_info = True
@@ -236,11 +268,32 @@ class LLMProvider:
     ) -> LLMResponse:
         """One non-streaming round-trip. Returns our normalized response."""
         payload = [m.to_openai() for m in messages]
-        try:
-            resp = self._litellm.completion(messages=payload, **{**self._common_kwargs(tools), **extra})
-        except Exception as e:
-            raise LLMError(explain_error(e, self.config.model)) from e
+        kwargs = {**self._common_kwargs(tools), **extra}
+        waits = max(0, self.config.rate_limit_waits)
+        for attempt in range(waits + 1):
+            self._pace()
+            try:
+                resp = self._litellm.completion(messages=payload, **kwargs)
+                break
+            except Exception as e:
+                if not _is_rate_limit(e) or is_daily_quota(e) or attempt == waits:
+                    raise LLMError(explain_error(e, self.config.model)) from e
+                hint = retry_hint_seconds(e)
+                delay = hint + 1.0 if hint is not None else 15.0 * (attempt + 1)
+                self._sleep(min(delay, self.config.rate_limit_max_wait))
         return self._parse(resp)
+
+    def _pace(self) -> None:
+        """Keep at least min_interval seconds between requests to this model."""
+        gap = self.config.min_interval
+        if gap <= 0:
+            return
+        with _PACE_LOCK:
+            last = _LAST_REQUEST.get(self.config.model)
+            now = self._clock()
+            if last is not None and now - last < gap:
+                self._sleep(gap - (now - last))
+            _LAST_REQUEST[self.config.model] = self._clock()
 
     def stream(
         self,
@@ -251,6 +304,7 @@ class LLMProvider:
         """Yield text chunks as they arrive (content only; tool-call streaming is
         assembled later when the agent loop needs it)."""
         payload = [m.to_openai() for m in messages]
+        self._pace()
         try:
             stream = self._litellm.completion(
                 messages=payload, stream=True, **{**self._common_kwargs(tools), **extra}
@@ -323,6 +377,9 @@ def explain_error(e: Exception, model: str) -> str:
     name = type(e).__name__
     detail = _upstream_detail(str(e))
     free = ":free" in model or model.endswith("/free")
+    if name == "RateLimitError" and is_daily_quota(e):
+        return (f"daily quota used up for {model}: {detail}. It resets at midnight Pacific "
+                f"time — wait, enable billing, or pick another model (/model), which has its own quota.")
     if name == "RateLimitError":
         hint = (" Free models are shared and often busy — retry in a moment, or switch "
                 "(/model) to openrouter/openrouter/free, which routes to an available free model."

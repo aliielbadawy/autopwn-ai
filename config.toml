@@ -16,13 +16,17 @@
 #   ollama/llama3.1                 (local — set api_base, no key needed)
 
 [llm]
-model = "anthropic/claude-sonnet-5-5"
-provider = "anthropic"
-api_key_env = "ANTHROPIC_API_KEY"
+model = "gemini/gemini-3.5-flash"
+provider = "gemini"
+api_key_env = "GEMINI_API_KEY"
 # api_base = "http://localhost:11434"   # uncomment for Ollama / vLLM / a gateway
 temperature = 0.2
 max_tokens = 4096
 timeout = 120
+# Pacing for low-quota keys. Gemini free tier allows 5 requests/minute, so keep
+# 13s between requests. Override per run with AUTOPWN_LLM_MIN_INTERVAL.
+min_interval = 13                        # seconds between model requests (0 = off)
+rate_limit_waits = 4                     # on a 429: wait and retry this many times
 require_tool_calling = true              # the agent needs tool-calling; enforced at startup
 
 [run]

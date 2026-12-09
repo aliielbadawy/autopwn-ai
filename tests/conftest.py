@@ -23,7 +23,8 @@ from autopwn.llm.provider import LLMError, LLMResponse, ToolCall, Usage
 def isolated_home(tmp_path, monkeypatch):
     home = tmp_path / "autopwn-home"
     monkeypatch.setenv("AUTOPWN_HOME", str(home))
-    for var in ("AUTOPWN_MODEL", "AUTOPWN_PROFILE", "AUTOPWN_RUN_ROOT", "AUTOPWN_API_BASE"):
+    for var in ("AUTOPWN_MODEL", "AUTOPWN_PROFILE", "AUTOPWN_RUN_ROOT", "AUTOPWN_API_BASE",
+                "AUTOPWN_LLM_MIN_INTERVAL"):
         monkeypatch.delenv(var, raising=False)
     import autopwn.recon.installer as installer
 

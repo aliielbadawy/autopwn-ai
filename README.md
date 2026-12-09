@@ -63,6 +63,14 @@ tool bundled, and connects to **any** LLM provider you choose.
   copy/export the chat (txt / md / html), human-in-the-loop approvals.
 - **Governance** — secrets vaulted as `«secret:…»` placeholders, hash-chained audit
   log, encrypted local storage.
+- **Risk assessment** — verified findings ranked fix-first (Critical / High / Medium /
+  Low) from CVSS × asset criticality × exposure. See [docs/RISK_ASSESSMENT.md](docs/RISK_ASSESSMENT.md).
+- **Multi-agent coordinator** — parallel per-target recon and detection.
+- **Web console** — a React + FastAPI dashboard in [`console/`](console/) for teams:
+  findings, users and roles, admin-defined scope, and a scan queue that sends orders
+  to the engine. See [Web console](#web-console).
+- **Works on free-tier keys** — optional pacing between model requests and automatic
+  waits on rate limits. See [Low-quota API keys](#low-quota-api-keys-free-tiers).
 
 ## Status
 
@@ -175,6 +183,49 @@ docker run --rm -e ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY autopwn \
     run "assess example.lab" -t example.lab --authorize
 ```
 
+## Web console
+
+[`console/`](console/) is a browser dashboard (React + FastAPI + PostgreSQL) on top of
+the engine. Analysts see their own findings; admins manage users, the approved scope
+and everything else. A scan request becomes a queued job; a separate worker process
+re-checks scope and runs `autopwnai run … --authorize` (with `--no-llm` for a dry
+run), then imports the verified findings.
+
+```bash
+cd console/backend && python -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
+cp .env.example .env    # fill it in, then export it in each terminal below
+uvicorn app.main:app --port 8000        # API (+ built UI)
+python -m app.worker                    # scan worker
+cd ../frontend && npm install && npm run dev
+```
+
+Worker settings that matter (see [`console/README.md`](console/README.md) for the full setup):
+
+| variable | what to set |
+|---|---|
+| `ENGINE_BIN` | absolute path to `autopwnai`, e.g. `~/autopwn-ai/.venv/bin/autopwnai` if it isn't on `PATH` ("Engine binary not found" otherwise) |
+| `ENGINE_HOME` | the engine's `AUTOPWN_HOME`. Store the key there: `AUTOPWN_HOME=$ENGINE_HOME autopwnai connect gemini` |
+| `ENGINE_PASSTHROUGH_ENV` | extra env the engine may see, e.g. `AUTOPWN_MODEL,AUTOPWN_LLM_MIN_INTERVAL` (the worker doesn't read `config.toml`) |
+
+First check: as admin, add your target under **Scope**, then queue a scan on **Scans**
+with **Dry run** ticked. Untick it for a real run; results land in **Findings**.
+
+## Low-quota API keys (free tiers)
+
+Free tiers allow only a few requests per minute (Gemini Flash free tier: 5/min, 20/day).
+The agent makes one request per step, so pace it:
+
+```toml
+[llm]
+model = "gemini/gemini-3.5-flash"
+min_interval = 13        # seconds between model requests (0 = off)
+rate_limit_waits = 4     # on a 429, wait (provider's retry hint, else backoff) and retry
+```
+
+Or per run: `AUTOPWN_LLM_MIN_INTERVAL=13`. A per-day quota fails fast with a clear
+message instead of retrying. It resets at midnight Pacific; enabling billing or switching
+models (each has its own quota) gets you going sooner.
+
 ## Safety model
 
 - **Authorized only** — a scope prompt + an acknowledgement (`--authorize`) are
@@ -190,6 +241,8 @@ docker run --rm -e ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY autopwn \
 - [User guide](docs/USER_GUIDE.md) — install, provider setup, usage, safety.
 - [Architecture](docs/ARCHITECTURE.md) — identity, scope, agent flow, governance.
 - [Build plan](docs/ROADMAP.md) — phases and their status.
+- [Risk assessment](docs/RISK_ASSESSMENT.md) — how findings are scored and ranked.
+- [Web console](console/README.md) — setup, security rules, engine integration.
 - [Security policy](SECURITY.md) — reporting issues, responsible use, key handling.
 
 ## Previews

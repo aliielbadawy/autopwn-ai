@@ -53,6 +53,7 @@ autopwnai = "autopwn.cli:main"
 autopwn = "autopwn.cli:main"
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]          # console/ has its own suite (run from console/backend)
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 filterwarnings = ["ignore::DeprecationWarning"]

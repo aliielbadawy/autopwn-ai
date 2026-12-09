@@ -30,3 +30,7 @@ memory.key
 .idea/
 .vscode/
 .DS_Store
+
+# local build logs and patch files
+*.log
+*.patch

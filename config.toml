@@ -36,6 +36,13 @@ in_scope = []
 out_of_scope = []
 authorized_ack = false                   # set true only when you are authorized to test the targets
 
+[risk]
+# Stage 7: risk = CVSS x asset criticality x exposure. Describe your assets in a
+# .toml/.json file (see docs/RISK_ASSESSMENT.md); hosts it does not list get the
+# default criticality, and exposure is inferred (public IP/FQDN -> internet).
+assets_file = ""
+default_criticality = "medium"           # critical | high | medium | low | minimal
+
 [logging]
 level = "info"                           # debug | info | warning | error
 json = true                              # write runs/<id>/events.jsonl

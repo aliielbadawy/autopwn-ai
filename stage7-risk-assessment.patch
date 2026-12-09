@@ -1,0 +1,1499 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 96a31f6..0a464aa 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,14 @@
+ # Changelog
+ 
++## Unreleased
++
++- **Stage 7 — risk assessment and prioritization** (`autopwn/risk`, `docs/RISK_ASSESSMENT.md`):
++  CVSS v3.1 (native) and v4.0 scoring, weighted risk `CVSS × asset criticality × exposure`
++  with documented scales, an explainable rule engine (floors / caps / boosts), and a
++  deterministic fix-first ranking with Critical / High / Medium / Low levels. Reports now
++  list findings in risk order and show the arithmetic and any rule that fired. New
++  `[risk]` config section (`assets_file`, `default_criticality`); new dependency `cvss`.
++
+ ## 0.1.0
+ 
+ First public release.
+diff --git a/autopwn/config.py b/autopwn/config.py
+index d5f25cd..d38172c 100644
+--- a/autopwn/config.py
++++ b/autopwn/config.py
+@@ -81,6 +81,13 @@ class RunConfig:
+     profile: str = "safe"                  # which [profiles.*] to activate
+ 
+ 
++@dataclass
++class RiskConfig:
++    """Stage 7 (risk assessment): where the operator's asset facts live."""
++    assets_file: str = ""                  # .toml / .json inventory (see docs/RISK_ASSESSMENT.md)
++    default_criticality: str = "medium"    # criticality of hosts the inventory does not mention
++
++
+ @dataclass
+ class LoggingConfig:
+     level: str = "info"                    # debug | info | warning | error
+@@ -94,6 +101,7 @@ class Config:
+     run: RunConfig = field(default_factory=RunConfig)
+     scope: ScopeConfig = field(default_factory=ScopeConfig)
+     logging: LoggingConfig = field(default_factory=LoggingConfig)
++    risk: RiskConfig = field(default_factory=RiskConfig)
+     profiles: dict[str, ProfileConfig] = field(default_factory=dict)
+     # MCP servers declared in config.toml as [[mcp.servers]] tables
+     # (name, command, args, env, trusted, enabled). Merged with the app's own list.
+@@ -164,6 +172,7 @@ def load_config(explicit: str | os.PathLike | None = None) -> Config:
+         run=_coerce(RunConfig, raw.get("run", {}), _where="run"),
+         scope=_coerce(ScopeConfig, raw.get("scope", {}), _where="scope"),
+         logging=_coerce(LoggingConfig, raw.get("logging", {}), _where="logging"),
++        risk=_coerce(RiskConfig, raw.get("risk", {}), _where="risk"),
+         profiles={},
+         source=path,
+     )
+diff --git a/autopwn/engine.py b/autopwn/engine.py
+index 9656cfe..096b060 100644
+--- a/autopwn/engine.py
++++ b/autopwn/engine.py
+@@ -42,6 +42,7 @@ from .memory.brief import long_term_brief
+ from .recon import TargetModel, register_recon_tools
+ from .recon.scanners import register_scanner_tools
+ from .report import ReportBuilder, ReportMeta, register_report_tools
++from .risk import AssetInventory
+ from .settings import CredentialStore, Settings, data_dir, mask
+ from .transcript import TRANSCRIPT_FILE, ExportMeta, Transcript, entries_from_messages, read_entries
+ from .transcript import export as export_transcript
+@@ -150,7 +151,8 @@ class EngineSession:
+         register_detection_tools(self.registry, ctx=ctx, pipeline=self.pipeline,
+                                  verifier=self.verifier, coverage=self.coverage,
+                                  target_model=self.target_model, redactor=self.redactor)
+-        register_report_tools(self.registry, ctx=ctx, pipeline=self.pipeline)
++        self.assets = self._load_assets()
++        register_report_tools(self.registry, ctx=ctx, pipeline=self.pipeline, assets=self.assets)
+         register_memory_tools(self.registry, ctx=ctx, memory=self.memory, kb=self.kb)
+         self.mcp = MCPManager(self.registry, log_dir=ctx.run_dir)
+         register_workflows(self.registry, ctx=ctx)
+@@ -465,13 +467,23 @@ class EngineSession:
+     def compact(self) -> bool:
+         return self.agent.conversation.maybe_compact(force=True)
+ 
++    def _load_assets(self) -> AssetInventory:
++        """Stage-7 asset inventory from `[risk]` config (defaults if unset or unreadable)."""
++        r = self.config.risk
++        base = self.config.source.parent if self.config.source else None
++        try:
++            return AssetInventory.from_settings(r.assets_file, r.default_criticality, base)
++        except (OSError, ValueError, KeyError) as e:
++            self.ctx.logger.warning("risk.assets", error=f"{type(e).__name__}: {e}")
++            return AssetInventory()
++
+     def generate_report(self, formats: list[str], style: str = "technical") -> dict:
+         verified = self.pipeline.reportable()
+         if not verified:
+             return {"_error": "no verified findings yet — nothing to report"}
+         meta = ReportMeta(run_id=self.ctx.run_id, goal=self.title or self.ctx.goal,
+                           targets=self.targets, profile=self.config.run.profile)
+-        results = ReportBuilder(self.ctx.run_dir / "reports").build(
++        results = ReportBuilder(self.ctx.run_dir / "reports", assets=self.assets).build(
+             verified, meta, formats=formats, style=style,
+             suspected_count=len(self.pipeline.suspected()))
+         self.audit.record("report", formats=formats, style=style, findings=len(verified))
+diff --git a/autopwn/report/builder.py b/autopwn/report/builder.py
+index 0dd633a..0f3d1ee 100644
+--- a/autopwn/report/builder.py
++++ b/autopwn/report/builder.py
+@@ -5,6 +5,7 @@ from dataclasses import dataclass
+ from pathlib import Path
+ 
+ from ..core.findings import Finding
++from ..risk import AssetInventory, assess_findings
+ from . import renderers
+ from .model import ReportMeta, build_report_data
+ 
+@@ -14,6 +15,7 @@ _EXT = {"json": "json", "markdown": "md", "md": "md", "html": "html", "pdf": "pd
+ @dataclass
+ class ReportBuilder:
+     out_dir: Path
++    assets: AssetInventory | None = None        # Stage-7 asset context (None -> defaults)
+ 
+     def __post_init__(self):
+         self.out_dir = Path(self.out_dir)
+@@ -29,7 +31,9 @@ class ReportBuilder:
+         suspected_count: int = 0,
+         basename: str | None = None,
+     ) -> dict[str, dict]:
+-        data = build_report_data(findings, meta, style=style, suspected_count=suspected_count)
++        risk = assess_findings(findings, self.assets)          # Stage 7: score, prioritize, rank
++        data = build_report_data(findings, meta, style=style, suspected_count=suspected_count,
++                                 risk=risk)
+         base = basename or f"report-{meta.run_id or 'autopwn'}-{style}"
+         results: dict[str, dict] = {}
+ 
+diff --git a/autopwn/report/model.py b/autopwn/report/model.py
+index 7c4ac11..4b02637 100644
+--- a/autopwn/report/model.py
++++ b/autopwn/report/model.py
+@@ -6,6 +6,7 @@ from datetime import UTC, datetime
+ 
+ from .. import __version__
+ from ..core.findings import Finding, Severity
++from ..risk import RiskItem, summarize
+ 
+ # severity → priority label + sort rank
+ _PRIORITY = {
+@@ -45,6 +46,17 @@ class ReportData:
+     findings: list[Finding]                       # VERIFIED, severity-sorted
+     style: str = "technical"                      # technical | executive
+     suspected_count: int = 0                      # for transparency in the summary
++    risk: dict[str, RiskItem] = field(default_factory=dict)   # Stage 7: finding id -> assessment
++
++    @property
++    def risk_counts(self) -> dict[str, int]:
++        """Findings per Stage-7 risk level (empty when no risk assessment was run)."""
++        return summarize(self.risk.values()) if self.risk else {}
++
++    def priority_for(self, f: Finding) -> str:
++        """Risk-based priority when assessed, else the CVSS-severity priority."""
++        r = self.risk.get(f.id)
++        return r.priority if r else priority_of(f)
+ 
+     @property
+     def counts(self) -> dict[str, int]:
+@@ -77,15 +89,25 @@ class ReportData:
+         rows = []
+         for f in self.findings:
+             d = f.to_dict()
+-            d["priority"] = priority_of(f)
++            d["priority"] = self.priority_for(f)
++            if f.id in self.risk:
++                d["risk"] = self.risk[f.id].to_dict()
+             rows.append(d)
+         return rows
+ 
+ 
+ def build_report_data(findings: list[Finding], meta: ReportMeta, *,
+-                      style: str = "technical", suspected_count: int = 0) -> ReportData:
+-    """Sort verified findings by CVSS (desc) and wrap with metadata."""
++                      style: str = "technical", suspected_count: int = 0,
++                      risk: list[RiskItem] | None = None) -> ReportData:
++    """Wrap verified findings with metadata. Sorted by CVSS (desc), or - when a
++    Stage-7 risk assessment is supplied - by risk rank (fix-first order)."""
+     verified = [f for f in findings if f.is_reportable]
+-    verified.sort(key=lambda f: f.severity.cvss_score, reverse=True)
++    by_id = {r.finding_id: r for r in (risk or [])}
++    if by_id:
++        # assessed findings in rank order; any unassessed ones after, by CVSS
++        verified.sort(key=lambda f: (by_id[f.id].rank if f.id in by_id else len(by_id) + 1,
++                                     -f.severity.cvss_score))
++    else:
++        verified.sort(key=lambda f: f.severity.cvss_score, reverse=True)
+     return ReportData(meta=meta, findings=verified, style=style,
+-                      suspected_count=suspected_count)
++                      suspected_count=suspected_count, risk=by_id)
+diff --git a/autopwn/report/registry.py b/autopwn/report/registry.py
+index 1018d24..cd066f7 100644
+--- a/autopwn/report/registry.py
++++ b/autopwn/report/registry.py
+@@ -9,7 +9,7 @@ from .builder import ReportBuilder
+ from .model import ReportMeta
+ 
+ 
+-def register_report_tools(registry: ToolRegistry, *, ctx=None, pipeline) -> None:
++def register_report_tools(registry: ToolRegistry, *, ctx=None, pipeline, assets=None) -> None:
+ 
+     def _meta() -> ReportMeta:
+         if ctx is not None:
+@@ -28,7 +28,7 @@ def register_report_tools(registry: ToolRegistry, *, ctx=None, pipeline) -> None
+                                    suspected=len(pipeline.suspected()))
+ 
+         out_dir = (ctx.run_dir / "reports") if ctx is not None else Path("reports")
+-        builder = ReportBuilder(out_dir)
++        builder = ReportBuilder(out_dir, assets=assets)
+         results = builder.build(verified, _meta(), formats=formats, style=style,
+                                 suspected_count=len(pipeline.suspected()))
+ 
+diff --git a/autopwn/report/renderers.py b/autopwn/report/renderers.py
+index 5343553..365a4c2 100644
+--- a/autopwn/report/renderers.py
++++ b/autopwn/report/renderers.py
+@@ -25,6 +25,7 @@ def to_json(data: ReportData, *, indent: int = 2) -> str:
+             "total": data.total,
+             "top_severity": data.top_severity,
+             "by_severity": data.counts,
++            "by_risk": data.risk_counts,
+             "by_owasp": data.by_owasp,
+             "suspected_not_reported": data.suspected_count,
+         },
+@@ -54,21 +55,47 @@ def to_markdown(data: ReportData) -> str:
+         L.append(f"_({data.suspected_count} suspected item(s) could not be safely "
+                  f"verified and are intentionally excluded — the false-positive filter.)_")
+     L.append("")
+-    L.append("| # | Priority | Severity | CVSS | Finding | Location |")
+-    L.append("|---|---|---|---|---|---|")
++    if data.risk:
++        rc = data.risk_counts
++        L.append(f"**Risk ranking** (CVSS x asset criticality x exposure): {rc['critical']} critical · "
++                 f"{rc['high']} high · {rc['medium']} medium · {rc['low']} low.")
++        L.append("")
++        L.append("| # | Priority | Risk | Score | CVSS | Finding | Location |")
++        L.append("|---|---|---|---|---|---|---|")
++    else:
++        L.append("| # | Priority | Severity | CVSS | Finding | Location |")
++        L.append("|---|---|---|---|---|---|")
+     for i, f in enumerate(data.findings, 1):
+         where = f.target.url or f.target.host
+         if f.target.param:
+             where += f" (`{f.target.param}`)"
+-        L.append(f"| {i} | {priority_of(f)} | {f.severity.rating.value} | "
+-                 f"{f.severity.cvss_score} | {f.title} | {where} |")
++        r = data.risk.get(f.id)
++        if r:
++            L.append(f"| {i} | {r.priority} | {r.level.value} | {r.risk_score} | "
++                     f"{r.cvss_score} | {f.title} | {where} |")
++        else:
++            L.append(f"| {i} | {priority_of(f)} | {f.severity.rating.value} | "
++                     f"{f.severity.cvss_score} | {f.title} | {where} |")
+     L.append("")
+     L.append("## Findings")
+     for i, f in enumerate(data.findings, 1):
+         L.append("")
+-        L.append(f"### {i}. {f.title}  — {f.severity.rating.value.upper()} "
+-                 f"(CVSS {f.severity.cvss_score}, {priority_of(f)})")
++        r = data.risk.get(f.id)
++        if r:
++            L.append(f"### {i}. {f.title}  — {r.level.value.upper()} "
++                     f"(risk {r.risk_score}, CVSS {r.cvss_score}, {r.priority})")
++        else:
++            L.append(f"### {i}. {f.title}  — {f.severity.rating.value.upper()} "
++                     f"(CVSS {f.severity.cvss_score}, {priority_of(f)})")
+         L.append("")
++        if r:
++            L.append(f"- **Risk:** {r.cvss_score} (CVSS {r.cvss_version or 'n/a'}) x {r.criticality_factor} "
++                     f"({r.criticality} asset) x {r.exposure_factor} ({r.exposure}) = **{r.risk_score}**")
++            for h in r.rules:
++                L.append(f"- **Prioritization rule:** {h.rule_id} — {h.before.value} → {h.after.value}")
++            if r.cvss_mismatch:
++                L.append(f"- **Note:** stored CVSS {r.cvss_stored} differs from its vector; "
++                         f"scored from the vector ({r.cvss_score}).")
+         L.append(f"- **Target:** {f.target.url or f.target.host}"
+                  + (f" · param `{f.target.param}`" if f.target.param else ""))
+         meta_bits = [b for b in (f.owasp, f.cwe) if b]
+diff --git a/autopwn/report/templates/base.html b/autopwn/report/templates/base.html
+index c65e463..b58776b 100644
+--- a/autopwn/report/templates/base.html
++++ b/autopwn/report/templates/base.html
+@@ -69,14 +69,21 @@
+   {% endif %}
+ 
+   <table>
+-    <thead><tr><th>#</th><th>Pri</th><th>Severity</th><th>CVSS</th><th>Finding</th><th>Location</th></tr></thead>
++    <thead><tr><th>#</th><th>Pri</th><th>{{ 'Risk' if data.risk else 'Severity' }}</th>{% if data.risk %}<th>Score</th>{% endif %}<th>CVSS</th><th>Finding</th><th>Location</th></tr></thead>
+     <tbody>
+     {% for f in data.findings %}
++      {% set r = data.risk.get(f.id) %}
+       <tr>
+         <td>{{ loop.index }}</td>
+-        <td>{{ f | priority }}</td>
++        <td>{{ data.priority_for(f) }}</td>
++        {% if r %}
++        <td><span class="badge sev-{{ r.level.value }}">{{ r.level.value }}</span></td>
++        <td>{{ r.risk_score }}</td>
++        <td>{{ r.cvss_score }}</td>
++        {% else %}
+         <td><span class="badge sev-{{ f.severity.rating.value }}">{{ f.severity.rating.value }}</span></td>
+         <td>{{ f.severity.cvss_score }}</td>
++        {% endif %}
+         <td>{{ f.title }}</td>
+         <td>{{ f.target.url or f.target.host }}{% if f.target.param %} (<code>{{ f.target.param }}</code>){% endif %}</td>
+       </tr>
+@@ -86,11 +93,21 @@
+ 
+   <h2>Findings</h2>
+   {% for f in data.findings %}
++  {% set r = data.risk.get(f.id) %}
+   <div class="finding">
+     <div class="top">
+       <h3>{{ loop.index }}. {{ f.title }}</h3>
++      {% if r %}
++      <span class="badge sev-{{ r.level.value }}">{{ r.level.value }} · risk {{ r.risk_score }} · CVSS {{ r.cvss_score }} · {{ r.priority }}</span>
++      {% else %}
+       <span class="badge sev-{{ f.severity.rating.value }}">{{ f.severity.rating.value }} · CVSS {{ f.severity.cvss_score }} · {{ f | priority }}</span>
++      {% endif %}
+     </div>
++    {% if r %}
++    <div class="kv"><b>Risk:</b> CVSS {{ r.cvss_score }}{% if r.cvss_version %} (v{{ r.cvss_version }}){% endif %} × {{ r.criticality_factor }} ({{ r.criticality }} asset) × {{ r.exposure_factor }} ({{ r.exposure }}) = <b>{{ r.risk_score }}</b>
++      {% for h in r.rules %}<br><b>Rule:</b> {{ h.rule_id }} — {{ h.before.value }} → {{ h.after.value }}{% endfor %}
++      {% if r.cvss_mismatch %}<br><span class="note">Stored CVSS {{ r.cvss_stored }} differs from its vector; scored from the vector.</span>{% endif %}</div>
++    {% endif %}
+     <div class="kv"><b>Target:</b> {{ f.target.url or f.target.host }}{% if f.target.param %} · param <code>{{ f.target.param }}</code>{% endif %}</div>
+     <div class="kv"><b>Mapping:</b> {{ f.owasp }}{% if f.cwe %} · {{ f.cwe }}{% endif %} &nbsp; <b>Confidence:</b> {{ '%.0f' | format(f.confidence * 100) }}%</div>
+     {% if f.severity.cvss_vector %}<div class="kv"><b>CVSS:</b> <code>{{ f.severity.cvss_vector }}</code></div>{% endif %}
+diff --git a/autopwn/risk/__init__.py b/autopwn/risk/__init__.py
+new file mode 100644
+index 0000000..685bc73
+--- /dev/null
++++ b/autopwn/risk/__init__.py
+@@ -0,0 +1,36 @@
++"""Stage 7 - Risk assessment and prioritization.
++
++    validated findings + asset info + exposure
++        -> CVSS scoring (v3.1 / v4.0)
++        -> weighted risk   Risk = CVSS x AssetCriticality x Exposure
++        -> rule-based prioritization
++        -> ranked findings with Critical / High / Medium / Low
++
++See docs/RISK_ASSESSMENT.md for the scales and rules.
++"""
++from .context import (
++    CRITICALITY_FACTORS,
++    EXPOSURE_FACTORS,
++    Asset,
++    AssetInventory,
++    ResolvedAsset,
++    infer_exposure,
++)
++from .cvss import CvssError, CvssScore, score_v3, score_v4, score_vector
++from .rules import DEFAULT_RULES, Rule, RuleContext, RuleHit
++from .scoring import (
++    DEFAULT_THRESHOLDS,
++    RiskItem,
++    RiskThresholds,
++    assess_finding,
++    assess_findings,
++    summarize,
++    weighted_risk,
++)
++
++__all__ = [
++    "Asset", "AssetInventory", "ResolvedAsset", "CRITICALITY_FACTORS", "EXPOSURE_FACTORS",
++    "infer_exposure", "CvssError", "CvssScore", "score_v3", "score_v4", "score_vector",
++    "Rule", "RuleContext", "RuleHit", "DEFAULT_RULES", "RiskItem", "RiskThresholds",
++    "DEFAULT_THRESHOLDS", "assess_finding", "assess_findings", "summarize", "weighted_risk",
++]
+diff --git a/autopwn/risk/context.py b/autopwn/risk/context.py
+new file mode 100644
+index 0000000..a9f6b0f
+--- /dev/null
++++ b/autopwn/risk/context.py
+@@ -0,0 +1,179 @@
++"""Asset context: how critical an asset is and how exposed it is.
++
++These are the two normalized factors in the Stage-7 model
++
++    Risk = CVSS x AssetCriticality x Exposure
++
++Both scales are documented here (and in docs/RISK_ASSESSMENT.md), live in the
++open in plain dicts so a team can tune them, and stay in (0, 1] so Risk keeps
++the 0-10 range of CVSS. This is a proposed prioritization model, **not** an
++official CVSS formula.
++"""
++from __future__ import annotations
++
++import ipaddress
++import json
++from dataclasses import dataclass, field
++from pathlib import Path
++
++from ..govern.scope import host_of, matches
++
++# --- Scale 1: business criticality of the asset (what breaks if it is owned) --
++CRITICALITY_FACTORS: dict[str, float] = {
++    "critical": 1.00,   # crown jewels: production data stores, identity/auth, payments
++    "high":     0.90,   # customer-facing production systems, admin consoles
++    "medium":   0.80,   # standard internal / business-supporting systems  (default)
++    "low":      0.65,   # non-sensitive systems, marketing sites
++    "minimal":  0.50,   # lab, sandbox, throw-away or test systems
++}
++DEFAULT_CRITICALITY = "medium"
++
++# --- Scale 2: exposure (how reachable the asset is for an attacker) ---------
++EXPOSURE_FACTORS: dict[str, float] = {
++    "internet":   1.00,   # reachable from the public internet
++    "extranet":   0.90,   # partner / DMZ / VPN-for-third-parties
++    "internal":   0.80,   # corporate or lab network, needs a foothold first
++    "restricted": 0.65,   # segmented / jump-host-only / admin VLAN
++    "local":      0.50,   # same host or physical access only
++}
++
++_INTERNAL_SUFFIXES = (".lab", ".local", ".internal", ".intranet", ".corp", ".lan",
++                      ".home.arpa", ".localdomain", ".test", ".example")
++
++
++def normalize_criticality(value: str | None) -> str:
++    v = (value or DEFAULT_CRITICALITY).strip().lower()
++    if v not in CRITICALITY_FACTORS:
++        raise ValueError(f"unknown criticality {value!r} (use one of: {', '.join(CRITICALITY_FACTORS)})")
++    return v
++
++
++def normalize_exposure(value: str | None) -> str | None:
++    if value is None or not str(value).strip():
++        return None
++    v = str(value).strip().lower()
++    if v not in EXPOSURE_FACTORS:
++        raise ValueError(f"unknown exposure {value!r} (use one of: {', '.join(EXPOSURE_FACTORS)})")
++    return v
++
++
++def infer_exposure(host: str) -> str:
++    """Best-effort exposure from the host alone: public IP / public FQDN ->
++    internet, private ranges and internal-looking names -> internal, loopback ->
++    local. Anything the operator states explicitly overrides this."""
++    h = host_of(host) or (host or "").strip().lower()
++    if not h:
++        return "internet"                      # unknown: assume the worst
++    if h == "localhost" or h.endswith(".localhost"):
++        return "local"
++    try:
++        ip = ipaddress.ip_address(h)
++    except ValueError:
++        if "." not in h or h.endswith(_INTERNAL_SUFFIXES):
++            return "internal"
++        return "internet"
++    if ip.is_loopback:
++        return "local"
++    if ip.is_private or ip.is_link_local:
++        return "internal"
++    return "internet"
++
++
++@dataclass
++class Asset:
++    """One inventory entry. `match` uses the same syntax as the scope gate:
++    host, `*.wildcard`, IP, CIDR or URL."""
++    match: str
++    criticality: str = DEFAULT_CRITICALITY
++    exposure: str | None = None          # None -> inferred from the host
++    name: str = ""
++    tags: tuple[str, ...] = ()
++
++    def __post_init__(self):
++        self.criticality = normalize_criticality(self.criticality)
++        self.exposure = normalize_exposure(self.exposure)
++        self.tags = tuple(self.tags or ())
++
++
++@dataclass(frozen=True)
++class ResolvedAsset:
++    """What the risk model actually uses for one finding."""
++    host: str
++    name: str
++    criticality: str
++    exposure: str
++    criticality_factor: float
++    exposure_factor: float
++    source: str            # "inventory" | "default"
++    tags: tuple[str, ...] = ()
++
++
++@dataclass
++class AssetInventory:
++    """Operator-supplied asset facts. First matching entry wins, so list the
++    most specific entries first. Hosts that match nothing get the defaults."""
++    assets: list[Asset] = field(default_factory=list)
++    default_criticality: str = DEFAULT_CRITICALITY
++
++    def lookup(self, host: str) -> Asset | None:
++        h = host_of(host) or (host or "").strip().lower()
++        for a in self.assets:
++            if matches(h, a.match):
++                return a
++        return None
++
++    def resolve(self, host: str) -> ResolvedAsset:
++        a = self.lookup(host)
++        h = host_of(host) or (host or "").strip().lower()
++        if a is not None:
++            crit = a.criticality
++            exp = a.exposure or infer_exposure(h)
++            name, src, tags = a.name or a.match, "inventory", a.tags
++        else:
++            crit, exp = normalize_criticality(self.default_criticality), infer_exposure(h)
++            name, src, tags = h, "default", ()
++        return ResolvedAsset(h, name, crit, exp, CRITICALITY_FACTORS[crit],
++                             EXPOSURE_FACTORS[exp], src, tags)
++
++    # --- loading -----------------------------------------------------------
++    @classmethod
++    def from_dict(cls, d: dict) -> AssetInventory:
++        items = d.get("assets", d if isinstance(d, list) else [])
++        assets = [Asset(match=i["match"], criticality=i.get("criticality", DEFAULT_CRITICALITY),
++                        exposure=i.get("exposure"), name=i.get("name", ""),
++                        tags=tuple(i.get("tags", ()))) for i in items]
++        return cls(assets, normalize_criticality((d.get("defaults") or {}).get("criticality")
++                                                 if isinstance(d, dict) else None))
++
++    @classmethod
++    def from_settings(cls, assets_file: str = "", default_criticality: str = DEFAULT_CRITICALITY,
++                      base_dir: str | Path | None = None) -> AssetInventory:
++        """Build the inventory from the `[risk]` config: an optional file (relative
++        paths resolve against `base_dir`) plus the default criticality."""
++        inv = cls()
++        if assets_file:
++            p = Path(assets_file).expanduser()
++            if not p.is_absolute() and base_dir is not None:
++                p = Path(base_dir) / p
++            inv = cls.from_file(p)
++        if default_criticality:
++            inv.default_criticality = normalize_criticality(default_criticality)
++        return inv
++
++    @classmethod
++    def from_file(cls, path: str | Path) -> AssetInventory:
++        """Load a `.json` or `.toml` inventory:
++
++            [defaults]
++            criticality = "medium"
++            [[assets]]
++            match = "*.prod.example.com"
++            criticality = "critical"
++            exposure = "internet"
++        """
++        p = Path(path)
++        text = p.read_text(encoding="utf-8")
++        if p.suffix.lower() == ".json":
++            return cls.from_dict(json.loads(text))
++        import tomllib
++        return cls.from_dict(tomllib.loads(text))
+diff --git a/autopwn/risk/cvss.py b/autopwn/risk/cvss.py
+new file mode 100644
+index 0000000..1a361fe
+--- /dev/null
++++ b/autopwn/risk/cvss.py
+@@ -0,0 +1,146 @@
++"""CVSS scoring.
++
++* **v3.1** (and v3.0) — implemented here from the FIRST specification, so it
++  works offline with no extra dependency and every number is traceable.
++* **v4.0** — delegated to the maintained `cvss` package (the v4.0 score comes
++  from a 270-entry macro-vector lookup table that is not worth re-typing).
++
++`score_vector()` dispatches on the `CVSS:x.y/` prefix and always returns the
++same `CvssScore` shape, so callers never care which version a finding uses.
++"""
++from __future__ import annotations
++
++import math
++from dataclasses import dataclass
++
++from ..core.findings import Severity
++
++
++class CvssError(ValueError):
++    """The vector is malformed, unsupported, or incomplete."""
++
++
++@dataclass(frozen=True)
++class CvssScore:
++    version: str                    # "3.0" | "3.1" | "4.0"
++    vector: str                     # normalized vector string
++    base_score: float               # 0.0 – 10.0
++    severity: Severity              # NVD/FIRST qualitative rating of the base score
++    exploitability: float | None = None   # v3.x sub-score (None for v4.0)
++    impact: float | None = None           # v3.x sub-score (None for v4.0)
++
++
++# ---------------------------------------------------------------- v3.x ----
++
++_AV = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}
++_AC = {"L": 0.77, "H": 0.44}
++_UI = {"N": 0.85, "R": 0.62}
++_CIA = {"H": 0.56, "L": 0.22, "N": 0.0}
++_PR_UNCHANGED = {"N": 0.85, "L": 0.62, "H": 0.27}
++_PR_CHANGED = {"N": 0.85, "L": 0.68, "H": 0.50}
++
++_V3_REQUIRED = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
++_V3_ALLOWED = {"AV": _AV, "AC": _AC, "PR": _PR_UNCHANGED, "UI": _UI, "S": {"U": 0, "C": 0},
++               "C": _CIA, "I": _CIA, "A": _CIA}
++
++
++def _roundup_31(x: float) -> float:
++    """CVSS 3.1 Roundup: smallest 1-decimal number >= x, immune to float error."""
++    i = round(x * 100000)
++    if i % 10000 == 0:
++        return i / 100000.0
++    return (math.floor(i / 10000) + 1) / 10.0
++
++
++def _roundup_30(x: float) -> float:
++    return math.ceil(x * 10) / 10.0
++
++
++def rating(score: float) -> Severity:
++    """Qualitative rating (identical bands for v3.x and v4.0)."""
++    return Severity.from_cvss(score)
++
++
++def _split(vector: str) -> tuple[str, dict[str, str]]:
++    parts = (vector or "").strip().split("/")
++    if not parts or not parts[0].upper().startswith("CVSS:"):
++        raise CvssError(f"not a CVSS vector (missing 'CVSS:x.y' prefix): {vector!r}")
++    version = parts[0].split(":", 1)[1]
++    metrics: dict[str, str] = {}
++    for p in parts[1:]:
++        if ":" not in p:
++            raise CvssError(f"bad metric {p!r} in {vector!r}")
++        k, v = p.split(":", 1)
++        if k in metrics:
++            raise CvssError(f"duplicate metric {k!r} in {vector!r}")
++        metrics[k] = v
++    return version, metrics
++
++
++def score_v3(vector: str) -> CvssScore:
++    """Base score of a CVSS v3.1 / v3.0 vector (temporal/environmental metrics
++    are accepted in the string but not used)."""
++    version, m = _split(vector)
++    if version not in ("3.1", "3.0"):
++        raise CvssError(f"not a v3.x vector: {vector!r}")
++    for key in _V3_REQUIRED:
++        if key not in m:
++            raise CvssError(f"missing base metric {key} in {vector!r}")
++        if m[key] not in _V3_ALLOWED[key]:
++            raise CvssError(f"invalid value {key}:{m[key]} in {vector!r}")
++
++    changed = m["S"] == "C"
++    pr = (_PR_CHANGED if changed else _PR_UNCHANGED)[m["PR"]]
++    iss = 1 - (1 - _CIA[m["C"]]) * (1 - _CIA[m["I"]]) * (1 - _CIA[m["A"]])
++    impact = 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15 if changed else 6.42 * iss
++    exploitability = 8.22 * _AV[m["AV"]] * _AC[m["AC"]] * pr * _UI[m["UI"]]
++
++    roundup = _roundup_31 if version == "3.1" else _roundup_30
++    if impact <= 0:
++        base = 0.0
++    elif changed:
++        base = roundup(min(1.08 * (impact + exploitability), 10))
++    else:
++        base = roundup(min(impact + exploitability, 10))
++
++    clean = f"CVSS:{version}/" + "/".join(f"{k}:{m[k]}" for k in _V3_REQUIRED)
++    return CvssScore(version, clean, base, rating(base),
++                     exploitability=round(exploitability, 1), impact=round(impact, 1))
++
++
++# ---------------------------------------------------------------- v4.0 ----
++
++def score_v4(vector: str) -> CvssScore:
++    """Base score of a CVSS v4.0 vector (needs the `cvss` package)."""
++    try:
++        from cvss import CVSS4
++    except ImportError as e:                                   # pragma: no cover
++        raise CvssError("CVSS v4.0 scoring needs the 'cvss' package: pip install cvss") from e
++    try:
++        c = CVSS4(vector.strip())
++    except Exception as e:
++        raise CvssError(f"invalid CVSS v4.0 vector {vector!r}: {e}") from e
++    base = float(c.base_score)
++    return CvssScore("4.0", c.clean_vector(), base, rating(base))
++
++
++# ------------------------------------------------------------- dispatch ----
++
++def score_vector(vector: str) -> CvssScore:
++    """Score any supported vector (v3.0, v3.1 or v4.0)."""
++    version, _ = _split(vector)
++    if version in ("3.1", "3.0"):
++        return score_v3(vector)
++    if version == "4.0":
++        return score_v4(vector)
++    raise CvssError(f"unsupported CVSS version {version!r} (supported: 3.0, 3.1, 4.0)")
++
++
++def score_or_none(vector: str) -> CvssScore | None:
++    """Like `score_vector` but returns None for an empty or invalid vector."""
++    if not vector:
++        return None
++    try:
++        return score_vector(vector)
++    except CvssError:
++        return None
+diff --git a/autopwn/risk/rules.py b/autopwn/risk/rules.py
+new file mode 100644
+index 0000000..6da2e41
+--- /dev/null
++++ b/autopwn/risk/rules.py
+@@ -0,0 +1,119 @@
++"""Rule-based prioritization: explicit, ordered, explainable overrides applied on
++top of the weighted score.
++
++The weighted score answers "how bad, in general, for this asset". Rules encode
++what a human triager would insist on regardless of the arithmetic ("an
++internet-facing SQL injection is Critical, full stop"). Every rule that changes
++a finding's level is recorded on the result, so the ranking is never a black box.
++
++Rules run in list order against the *current* level; each can
++  * floor  - raise the level to at least `level`
++  * cap    - lower the level to at most `level`
++  * boost  - raise the level by `steps`
++Put caps last so they win over floors/boosts.
++"""
++from __future__ import annotations
++
++from collections.abc import Callable
++from dataclasses import dataclass
++
++from ..core.findings import Finding, Severity
++from .context import ResolvedAsset
++from .cvss import CvssScore
++
++# order used to compare / move levels
++LEVELS: tuple[Severity, ...] = (Severity.INFO, Severity.LOW, Severity.MEDIUM,
++                                Severity.HIGH, Severity.CRITICAL)
++
++
++def level_index(level: Severity) -> int:
++    return LEVELS.index(level)
++
++
++def level_at(index: int) -> Severity:
++    return LEVELS[max(0, min(index, len(LEVELS) - 1))]
++
++
++@dataclass(frozen=True)
++class RuleContext:
++    """Everything a rule condition may look at."""
++    finding: Finding
++    cvss: CvssScore | None
++    asset: ResolvedAsset
++    risk_score: float
++    level: Severity
++    exploit_known: bool = False
++
++    @property
++    def cvss_score(self) -> float:
++        return self.cvss.base_score if self.cvss else self.finding.severity.cvss_score
++
++    @property
++    def cwe_number(self) -> int | None:
++        cwe = (self.finding.cwe or "").upper().replace("CWE-", "").strip()
++        return int(cwe) if cwe.isdigit() else None
++
++
++@dataclass(frozen=True)
++class Rule:
++    id: str
++    description: str
++    when: Callable[[RuleContext], bool]
++    action: str                       # "floor" | "cap" | "boost"
++    level: Severity | None = None     # for floor / cap
++    steps: int = 1                    # for boost
++
++    def apply(self, current: Severity) -> Severity:
++        i = level_index(current)
++        if self.action == "floor":
++            return level_at(max(i, level_index(self.level)))
++        if self.action == "cap":
++            return level_at(min(i, level_index(self.level)))
++        if self.action == "boost":
++            return level_at(i + self.steps)
++        raise ValueError(f"unknown rule action {self.action!r}")
++
++
++@dataclass(frozen=True)
++class RuleHit:
++    rule_id: str
++    description: str
++    before: Severity
++    after: Severity
++
++
++# CWEs where one verified finding is already a likely full compromise:
++# OS-command / command / SQL / code injection, unsafe deserialization,
++# missing or broken authentication, unrestricted upload. (Exposed secrets, CWE-798,
++# are deliberately NOT here - they are often low-privilege keys; R4 floors them at High.)
++CRITICAL_CLASS_CWES = frozenset({77, 78, 89, 94, 95, 287, 306, 434, 502})
++
++
++def _internet(c: RuleContext) -> bool:
++    return c.asset.exposure == "internet"
++
++
++DEFAULT_RULES: tuple[Rule, ...] = (
++    Rule("R1-critical-class-internet",
++         "Injection / missing-auth / deserialization class on an internet-facing asset is Critical.",
++         lambda c: _internet(c) and c.cwe_number in CRITICAL_CLASS_CWES and c.cvss_score >= 7.0,
++         "floor", Severity.CRITICAL),
++    Rule("R2-known-exploited",
++         "A publicly known / actively exploited issue moves up one level and is at least High.",
++         lambda c: c.exploit_known, "boost", steps=1),
++    Rule("R2b-known-exploited-floor",
++         "Known-exploited issues are never below High.",
++         lambda c: c.exploit_known, "floor", Severity.HIGH),
++    Rule("R3-crown-jewel",
++         "Anything scored High+ by CVSS on a critical-criticality asset is at least High.",
++         lambda c: c.asset.criticality == "critical" and c.cvss_score >= 7.0,
++         "floor", Severity.HIGH),
++    Rule("R4-exposed-secret-internet",
++         "Hard-coded or exposed secrets / sensitive files reachable from the internet are at least High.",
++         lambda c: _internet(c) and c.cwe_number in {200, 312, 522, 538, 540, 798} and c.cvss_score >= 5.0,
++         "floor", Severity.HIGH),
++    Rule("R5-local-only-cap",
++         "Issues needing local/physical access on a non-critical asset never exceed Medium.",
++         lambda c: c.asset.exposure == "local" and c.asset.criticality != "critical",
++         "cap", Severity.MEDIUM),
++)
+diff --git a/autopwn/risk/scoring.py b/autopwn/risk/scoring.py
+new file mode 100644
+index 0000000..7b0deb8
+--- /dev/null
++++ b/autopwn/risk/scoring.py
+@@ -0,0 +1,164 @@
++"""Weighted risk scoring and the Stage-7 entry point.
++
++    Risk = CVSS x AssetCriticality x Exposure         (0 - 10)
++
++then map the score to Critical / High / Medium / Low, apply the prioritization
++rules, and rank. Only VERIFIED findings are assessed by default - the same
++false-positive filter the report uses.
++"""
++from __future__ import annotations
++
++from collections import Counter
++from collections.abc import Collection, Iterable, Sequence
++from dataclasses import asdict, dataclass, field
++
++from ..core.findings import Finding, Severity
++from .context import AssetInventory, ResolvedAsset
++from .cvss import CvssScore, score_or_none
++from .rules import DEFAULT_RULES, Rule, RuleContext, RuleHit, level_index
++
++_PRIORITY = {Severity.CRITICAL: "P1", Severity.HIGH: "P2", Severity.MEDIUM: "P3",
++             Severity.LOW: "P4", Severity.INFO: "P5"}
++
++
++@dataclass(frozen=True)
++class RiskThresholds:
++    """Risk-score cut-offs. Risk is compressed below CVSS by the two factors, so
++    these sit lower than CVSS's own 9.0 / 7.0 / 4.0 bands."""
++    critical: float = 8.0
++    high: float = 6.0
++    medium: float = 3.5
++
++    def level(self, score: float) -> Severity:
++        if score <= 0:
++            return Severity.INFO
++        if score >= self.critical:
++            return Severity.CRITICAL
++        if score >= self.high:
++            return Severity.HIGH
++        if score >= self.medium:
++            return Severity.MEDIUM
++        return Severity.LOW
++
++
++DEFAULT_THRESHOLDS = RiskThresholds()
++
++
++def weighted_risk(cvss_score: float, criticality_factor: float, exposure_factor: float) -> float:
++    """The documented project model. Factors must be in (0, 1]."""
++    for name, v in (("criticality_factor", criticality_factor), ("exposure_factor", exposure_factor)):
++        if not 0 < v <= 1:
++            raise ValueError(f"{name} must be in (0, 1], got {v}")
++    return round(max(0.0, min(cvss_score, 10.0)) * criticality_factor * exposure_factor, 2)
++
++
++@dataclass
++class RiskItem:
++    """The Stage-7 output row for one finding."""
++    finding_id: str
++    title: str
++    host: str
++    url: str
++    param: str
++    cvss_version: str          # "3.1" | "4.0" | "" when only a bare score was available
++    cvss_vector: str
++    cvss_score: float
++    cvss_source: str           # "vector" (recomputed) | "stored" (score taken as given)
++    cvss_stored: float         # the score the finding carried before Stage 7
++    criticality: str
++    exposure: str
++    criticality_factor: float
++    exposure_factor: float
++    risk_score: float
++    score_level: Severity      # level from the weighted score alone
++    level: Severity            # final level after rules
++    priority: str              # P1..P5
++    rules: list[RuleHit] = field(default_factory=list)
++    asset_source: str = "default"
++    confidence: float = 0.0
++    rank: int = 0
++
++    @property
++    def cvss_mismatch(self) -> bool:
++        """True when the finding's stored score disagrees with its own vector."""
++        return self.cvss_source == "vector" and abs(self.cvss_score - self.cvss_stored) > 0.05
++
++    def to_dict(self) -> dict:
++        d = asdict(self)
++        d["cvss_mismatch"] = self.cvss_mismatch
++        d["score_level"] = self.score_level.value
++        d["level"] = self.level.value
++        for h in d["rules"]:
++            h["before"] = h["before"].value if hasattr(h["before"], "value") else h["before"]
++            h["after"] = h["after"].value if hasattr(h["after"], "value") else h["after"]
++        return d
++
++
++def _cvss_for(f: Finding) -> tuple[CvssScore | None, float, str]:
++    """CVSS to use: recompute from the vector when there is a valid one, else
++    trust the stored score."""
++    scored = score_or_none(f.severity.cvss_vector)
++    if scored is not None:
++        return scored, scored.base_score, "vector"
++    return None, float(f.severity.cvss_score), "stored"
++
++
++def assess_finding(f: Finding, asset: ResolvedAsset, *,
++                   rules: Sequence[Rule] = DEFAULT_RULES,
++                   thresholds: RiskThresholds = DEFAULT_THRESHOLDS,
++                   exploit_known: bool = False) -> RiskItem:
++    cvss, cvss_score, source = _cvss_for(f)
++    risk = weighted_risk(cvss_score, asset.criticality_factor, asset.exposure_factor)
++    score_level = thresholds.level(risk)
++
++    level, hits = score_level, []
++    for rule in rules:
++        ctx = RuleContext(f, cvss, asset, risk, level, exploit_known)
++        if rule.when(ctx):
++            new = rule.apply(level)
++            if new != level:
++                hits.append(RuleHit(rule.id, rule.description, level, new))
++                level = new
++
++    return RiskItem(
++        finding_id=f.id, title=f.title, host=f.target.host or asset.host,
++        url=f.target.url or "", param=f.target.param or "",
++        cvss_version=cvss.version if cvss else "", cvss_vector=cvss.vector if cvss else f.severity.cvss_vector,
++        cvss_score=cvss_score, cvss_source=source, cvss_stored=float(f.severity.cvss_score),
++        criticality=asset.criticality, exposure=asset.exposure,
++        criticality_factor=asset.criticality_factor, exposure_factor=asset.exposure_factor,
++        risk_score=risk, score_level=score_level, level=level, priority=_PRIORITY[level],
++        rules=hits, asset_source=asset.source, confidence=f.confidence)
++
++
++def assess_findings(findings: Iterable[Finding], inventory: AssetInventory | None = None, *,
++                    rules: Sequence[Rule] = DEFAULT_RULES,
++                    thresholds: RiskThresholds = DEFAULT_THRESHOLDS,
++                    exploit_known: Collection[str] = (),
++                    include_unverified: bool = False) -> list[RiskItem]:
++    """Stage 7: score, level, prioritize and rank. Returns items best-first
++    (rank 1 = fix first). Ties break on risk score, then CVSS, then confidence,
++    then id, so the order is deterministic."""
++    inv = inventory or AssetInventory()
++    known = set(exploit_known)
++    items = []
++    for f in findings:
++        if not (f.is_reportable or include_unverified):
++            continue
++        asset = inv.resolve(f.target.host or f.target.url or "")
++        items.append(assess_finding(f, asset, rules=rules, thresholds=thresholds,
++                                    exploit_known=f.id in known))
++    items.sort(key=lambda i: (-level_index(i.level), -i.risk_score, -i.cvss_score,
++                              -i.confidence, i.finding_id))
++    for n, it in enumerate(items, 1):
++        it.rank = n
++    return items
++
++
++def summarize(items: Iterable[RiskItem]) -> dict[str, int]:
++    """Counts per final level, always with all four Stage-7 levels present."""
++    c = Counter(i.level.value for i in items)
++    out = {lvl: c.get(lvl, 0) for lvl in ("critical", "high", "medium", "low")}
++    if c.get("info"):
++        out["info"] = c["info"]
++    return out
+diff --git a/config.toml b/config.toml
+index aab86e6..2534b13 100644
+--- a/config.toml
++++ b/config.toml
+@@ -36,6 +36,13 @@ in_scope = []
+ out_of_scope = []
+ authorized_ack = false                   # set true only when you are authorized to test the targets
+ 
++[risk]
++# Stage 7: risk = CVSS x asset criticality x exposure. Describe your assets in a
++# .toml/.json file (see docs/RISK_ASSESSMENT.md); hosts it does not list get the
++# default criticality, and exposure is inferred (public IP/FQDN -> internet).
++assets_file = ""
++default_criticality = "medium"           # critical | high | medium | low | minimal
++
+ [logging]
+ level = "info"                           # debug | info | warning | error
+ json = true                              # write runs/<id>/events.jsonl
+diff --git a/docs/RISK_ASSESSMENT.md b/docs/RISK_ASSESSMENT.md
+new file mode 100644
+index 0000000..82f0fc8
+--- /dev/null
++++ b/docs/RISK_ASSESSMENT.md
+@@ -0,0 +1,121 @@
++# Stage 7 — Risk Assessment and Prioritization
++
++**Input:** verified findings (with CVSS vector/score), asset information, exposure context.
++**Output:** findings ranked fix-first, each with a risk level — **Critical / High / Medium / Low**.
++**Code:** `autopwn/risk/` · **Tests:** `tests/test_risk.py`
++
++```
++verified findings ──► 1. CVSS scoring ──► 2. weighted risk ──► 3. rule-based prioritization ──► ranked list
++                      (v3.1 / v4.0)       CVSS × C × E          floors / caps / boosts
++```
++
++Only **verified** findings are assessed (the same false-positive filter the report uses).
++
++## 1. CVSS scoring
++
++`autopwn.risk.score_vector(vector)` dispatches on the `CVSS:x.y/` prefix.
++
++| Version | Implementation |
++|---|---|
++| 3.1 (and 3.0) | Native, from the FIRST specification (`Roundup` included). Cross-checked against the reference `cvss` package. |
++| 4.0 | Delegated to the `cvss` package (the score comes from a 270-entry macro-vector lookup table). |
++
++The score is **recomputed from the vector** when the finding has a valid one; otherwise the stored
++score is used (`cvss_source` = `vector` / `stored`). If the two disagree, `cvss_mismatch` is set and
++the report says so.
++
++## 2. Weighted risk score
++
++> **Risk = CVSS × Asset Criticality × Exposure**  (0 – 10)
++
++This is a **proposed prioritization model, not an official CVSS formula.** Both factors are
++normalized to (0, 1] so Risk stays on CVSS's 0–10 scale. Scales live in `autopwn/risk/context.py`.
++
++**Asset criticality** — what breaks if the asset is owned
++
++| Level | Factor | Typical asset |
++|---|---|---|
++| critical | 1.00 | crown jewels: production data stores, identity/auth, payments |
++| high | 0.90 | customer-facing production, admin consoles |
++| medium | 0.80 | standard internal / business-supporting systems **(default)** |
++| low | 0.65 | non-sensitive systems, marketing sites |
++| minimal | 0.50 | lab, sandbox, test |
++
++**Exposure** — how reachable the asset is
++
++| Level | Factor | Meaning |
++|---|---|---|
++| internet | 1.00 | reachable from the public internet |
++| extranet | 0.90 | partner / DMZ |
++| internal | 0.80 | corporate or lab network (needs a foothold) |
++| restricted | 0.65 | segmented, jump-host-only, admin VLAN |
++| local | 0.50 | same host or physical access only |
++
++If exposure isn't stated it is **inferred from the host**: public IP / public FQDN → internet;
++private ranges, single-label names, `.lab` `.local` `.internal` `.corp` `.lan`… → internal;
++loopback / `localhost` → local.
++
++**Risk score → level** (`RiskThresholds`, tunable): **Critical ≥ 8.0 · High ≥ 6.0 · Medium ≥ 3.5 · Low > 0**.
++The cut-offs sit below CVSS's own 9 / 7 / 4 because the two factors compress the score.
++
++## 3. Rule-based prioritization
++
++Ordered, explainable overrides applied on top of the weighted level. Every rule that changes a level
++is recorded on the result (`rules`) and printed in the report. Rules can **floor**, **cap** or **boost**.
++
++| Rule | Effect |
++|---|---|
++| R1-critical-class-internet | Injection / missing-auth / deserialization / upload CWE (77, 78, 89, 94, 95, 287, 306, 434, 502) on an internet-facing asset, CVSS ≥ 7 → **Critical** |
++| R2-known-exploited | Known / actively-exploited issue → **+1 level** |
++| R2b-known-exploited-floor | …and never below **High** |
++| R3-crown-jewel | CVSS ≥ 7 on a *critical* asset → at least **High** |
++| R4-exposed-secret-internet | Secrets / sensitive-data CWEs (200, 312, 522, 538, 540, 798) on the internet, CVSS ≥ 5 → at least **High** |
++| R5-local-only-cap | Local-only exposure on a non-critical asset → at most **Medium** (last, so it wins) |
++
++Custom rules: `Rule(id, description, when=lambda ctx: ..., action="floor"|"cap"|"boost", level=...)`
++and pass `rules=(*DEFAULT_RULES, my_rule)` to `assess_findings`.
++`exploit_known` takes finding ids (there is no built-in KEV/EPSS feed).
++
++## Ranking
++
++Level (critical → low), then risk score, then CVSS, then confidence, then finding id — deterministic.
++`rank 1` = fix first; `priority` is P1 (critical) … P4 (low).
++
++## Using it
++
++**Describe your assets** (optional) in `assets.toml` (or `.json`), first match wins — list specific entries first:
++
++```toml
++[defaults]
++criticality = "medium"
++
++[[assets]]
++match = "db.prod.example.com"      # host, *.wildcard, IP, CIDR or URL — same syntax as the scope gate
++criticality = "critical"
++exposure = "restricted"
++name = "production database"
++
++[[assets]]
++match = "*.example.com"
++criticality = "high"
++```
++
++and point to it from `config.toml`:
++
++```toml
++[risk]
++assets_file = "assets.toml"
++default_criticality = "medium"
++```
++
++Reports (`json`, `md`, `html`, `pdf`) then include the risk level, score, the arithmetic, and any rule that fired,
++and list findings in risk-rank order. From Python:
++
++```python
++from autopwn.risk import AssetInventory, assess_findings
++
++items = assess_findings(pipeline.reportable(), AssetInventory.from_file("assets.toml"),
++                        exploit_known={"AP-1A2B3C4D"})
++for it in items:
++    print(it.rank, it.level.value, it.risk_score, it.title, [r.rule_id for r in it.rules])
++```
+diff --git a/pyproject.toml b/pyproject.toml
+index 1766c67..f25de4c 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -30,6 +30,7 @@ dependencies = [
+     "mcp>=1.0",
+     "tenacity>=8",          # LiteLLM retries (429 / 5xx / network)
+     "playwright>=1.40",     # the real browser behind the browser_* tools
++    "cvss>=3.4",            # CVSS v4.0 scoring (v3.1 is implemented in autopwn.risk)
+ ]
+ 
+ [project.optional-dependencies]
+diff --git a/tests/test_risk.py b/tests/test_risk.py
+new file mode 100644
+index 0000000..75c4073
+--- /dev/null
++++ b/tests/test_risk.py
+@@ -0,0 +1,332 @@
++"""Stage 7 tests: CVSS scoring (v3.1 / v4.0), weighted risk, rule-based
++prioritization, ranking, and the report integration.
++"""
++from __future__ import annotations
++
++import json
++
++import pytest
++
++from autopwn.config import ConfigError, load_config
++from autopwn.core.findings import Evidence, Finding, Severity, SeverityInfo, Status, Target
++from autopwn.detect.signatures import VULN_CLASSES
++from autopwn.report import ReportBuilder, ReportMeta, build_report_data, renderers
++from autopwn.risk import (
++    CRITICALITY_FACTORS,
++    DEFAULT_RULES,
++    EXPOSURE_FACTORS,
++    Asset,
++    AssetInventory,
++    CvssError,
++    RiskThresholds,
++    Rule,
++    assess_findings,
++    infer_exposure,
++    score_v3,
++    score_vector,
++    summarize,
++    weighted_risk,
++)
++
++SQLI = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"            # 9.8
++XSS = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"             # 6.1
++HEADERS = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:N/A:N"         # 4.3
++V4_ALL_HIGH = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"   # 9.3
++
++
++def _f(fid="AP-1", title="SQL Injection", host="shop.example.com", vector=SQLI, score=None,
++       cwe="CWE-89", status=Status.VERIFIED, confidence=0.95):
++    base = score if score is not None else (score_vector(vector).base_score if vector else 0.0)
++    return Finding(id=fid, title=title, target=Target(host=host, url=f"https://{host}/x", param="id"),
++                   severity=SeverityInfo(cvss_score=base, cvss_vector=vector,
++                                         rating=Severity.from_cvss(base)),
++                   owasp="A03:2021-Injection", cwe=cwe,
++                   evidence=Evidence(request="GET /x?id=1'", response="err"),
++                   safe_poc="differential", detection_guidance="watch", remediation="fix",
++                   confidence=confidence, status=status)
++
++
++# ------------------------------------------------------------------ CVSS ----
++
++@pytest.mark.parametrize("vector,expected", [
++    (SQLI, 9.8),
++    (XSS, 6.1),
++    (HEADERS, 4.3),
++    ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", 10.0),
++    ("CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N", 1.8),
++    ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N", 0.0),        # no impact -> 0
++    ("CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 9.8),
++])
++def test_cvss_v3_base_scores(vector, expected):
++    assert score_v3(vector).base_score == expected
++
++
++def test_cvss_v3_result_shape():
++    s = score_vector(SQLI)
++    assert s.version == "3.1" and s.severity is Severity.CRITICAL
++    assert s.exploitability == 3.9 and s.impact == 5.9
++    assert score_vector("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N").severity is Severity.INFO
++
++
++def test_cvss_v4():
++    s = score_vector(V4_ALL_HIGH)
++    assert s.version == "4.0" and s.base_score == 9.3 and s.severity is Severity.CRITICAL
++    low = score_vector("CVSS:4.0/AV:L/AC:H/AT:P/PR:H/UI:A/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N")
++    assert 0 < low.base_score < 3.0 and low.severity is Severity.LOW
++
++
++@pytest.mark.parametrize("bad", [
++    "", "AV:N/AC:L", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H",        # missing A
++    "CVSS:3.1/AV:X/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",                      # bad value
++    "CVSS:3.1/AV:N/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",                 # duplicate
++    "CVSS:2.0/AV:N/AC:L/Au:N/C:P/I:P/A:P", "CVSS:4.0/garbage",
++])
++def test_cvss_rejects_bad_vectors(bad):
++    with pytest.raises(CvssError):
++        score_vector(bad)
++
++
++def test_every_class_vector_parses():
++    for vc in VULN_CLASSES.values():
++        if vc.cvss_vector:
++            assert 0 <= score_vector(vc.cvss_vector).base_score <= 10
++
++
++@pytest.mark.xfail(reason="signatures.py stores scores that disagree with their own vectors for "
++                          "cookie_flags, info_leak_console, mixed_content, exposed_service, "
++                          "mobile_exported, mobile_weak_crypto, mobile_debuggable", strict=False)
++def test_class_table_scores_match_their_vectors():
++    bad = [k for k, vc in VULN_CLASSES.items()
++           if vc.cvss_vector and score_vector(vc.cvss_vector).base_score != vc.cvss_score]
++    assert not bad, bad
++
++
++# ---------------------------------------------------------- asset context ----
++
++@pytest.mark.parametrize("host,expected", [
++    ("shop.example.com", "internet"), ("8.8.8.8", "internet"), ("https://app.acme.io/login", "internet"),
++    ("10.0.5.7", "internal"), ("192.168.1.10", "internal"), ("juice.company.lab", "internal"),
++    ("db01", "internal"), ("intranet.corp", "internal"),
++    ("127.0.0.1", "local"), ("localhost", "local"), ("", "internet"),
++])
++def test_infer_exposure(host, expected):
++    assert infer_exposure(host) == expected
++
++
++def test_scales_are_normalized():
++    for scale in (CRITICALITY_FACTORS, EXPOSURE_FACTORS):
++        assert all(0 < v <= 1 for v in scale.values())
++        assert max(scale.values()) == 1.0
++    assert list(CRITICALITY_FACTORS.values()) == sorted(CRITICALITY_FACTORS.values(), reverse=True)
++    assert list(EXPOSURE_FACTORS.values()) == sorted(EXPOSURE_FACTORS.values(), reverse=True)
++
++
++def test_inventory_lookup_first_match_wins_and_defaults():
++    inv = AssetInventory([
++        Asset("db.prod.example.com", "critical", "restricted", name="prod db"),
++        Asset("*.prod.example.com", "high"),
++        Asset("10.0.5.0/24", "low", "internal"),
++    ])
++    a = inv.resolve("db.prod.example.com")
++    assert (a.criticality, a.exposure, a.name, a.source) == ("critical", "restricted", "prod db", "inventory")
++    w = inv.resolve("https://www.prod.example.com/x")
++    assert (w.criticality, w.exposure) == ("high", "internet")          # exposure inferred
++    assert inv.resolve("10.0.5.9").criticality == "low"
++    d = inv.resolve("other.example.org")
++    assert (d.criticality, d.source) == ("medium", "default")
++    assert d.criticality_factor == CRITICALITY_FACTORS["medium"]
++
++
++def test_inventory_validation():
++    with pytest.raises(ValueError):
++        Asset("a.example.com", "super-critical")
++    with pytest.raises(ValueError):
++        Asset("a.example.com", "high", "orbital")
++
++
++def test_inventory_from_files(tmp_path):
++    (tmp_path / "a.toml").write_text(
++        '[defaults]\ncriticality = "low"\n[[assets]]\nmatch = "*.prod.example.com"\n'
++        'criticality = "critical"\nexposure = "internet"\n')
++    inv = AssetInventory.from_file(tmp_path / "a.toml")
++    assert inv.resolve("x.prod.example.com").criticality == "critical"
++    assert inv.resolve("elsewhere.example.com").criticality == "low"
++    (tmp_path / "a.json").write_text(json.dumps(
++        {"assets": [{"match": "10.1.0.0/16", "criticality": "high", "exposure": "restricted"}]}))
++    assert AssetInventory.from_file(tmp_path / "a.json").resolve("10.1.2.3").exposure == "restricted"
++    s = AssetInventory.from_settings("a.toml", "high", base_dir=tmp_path)   # relative path + override
++    assert s.default_criticality == "high" and s.resolve("x.prod.example.com").criticality == "critical"
++
++
++# ------------------------------------------------------- weighted scoring ----
++
++def test_weighted_risk_formula_and_validation():
++    assert weighted_risk(9.8, 1.0, 1.0) == 9.8
++    assert weighted_risk(9.8, 0.8, 0.8) == 6.27
++    assert weighted_risk(0.0, 1.0, 1.0) == 0.0
++    for bad in (0, -0.1, 1.2):
++        with pytest.raises(ValueError):
++            weighted_risk(5.0, bad, 1.0)
++
++
++def test_threshold_boundaries():
++    t = RiskThresholds()
++    assert [t.level(x) for x in (0, 0.1, 3.49, 3.5, 5.99, 6.0, 7.99, 8.0, 10)] == [
++        Severity.INFO, Severity.LOW, Severity.LOW, Severity.MEDIUM, Severity.MEDIUM,
++        Severity.HIGH, Severity.HIGH, Severity.CRITICAL, Severity.CRITICAL]
++
++
++def test_same_cvss_ranks_by_asset_context():
++    inv = AssetInventory([Asset("crown.example.com", "critical", "internet"),
++                          Asset("sandbox.lab", "minimal", "internal")])
++    items = assess_findings([_f("A", host="sandbox.lab", vector=XSS, cwe="CWE-79", title="XSS"),
++                             _f("B", host="crown.example.com", vector=XSS, cwe="CWE-79", title="XSS")],
++                            inv)
++    assert [i.finding_id for i in items] == ["B", "A"]
++    assert items[0].risk_score == 6.1 and items[0].level is Severity.HIGH
++    assert items[1].risk_score == round(6.1 * 0.5 * 0.8, 2) and items[1].level is Severity.LOW
++
++
++# ------------------------------------------------------------------ rules ----
++
++def _one(finding, inv=None, **kw):
++    return assess_findings([finding], inv, **kw)[0]
++
++
++def test_rule_critical_class_on_internet_asset():
++    it = _one(_f())                                    # default medium criticality, internet
++    assert it.risk_score == round(9.8 * 0.8, 2) and it.score_level is Severity.HIGH
++    assert it.level is Severity.CRITICAL and it.priority == "P1"
++    assert [h.rule_id for h in it.rules] == ["R1-critical-class-internet"]
++    assert (it.rules[0].before, it.rules[0].after) == (Severity.HIGH, Severity.CRITICAL)
++
++
++def test_rule_not_applied_when_internal():
++    it = _one(_f(host="app.corp"))                     # internal -> R1 must not fire
++    assert it.level is Severity.HIGH and not it.rules
++    assert it.risk_score == round(9.8 * 0.8 * 0.8, 2)
++
++
++def test_rule_known_exploited_boosts_and_floors():
++    f = _f(host="app.corp", vector=HEADERS, cwe="CWE-693", title="Weak CSP")
++    base = _one(f)
++    assert base.level is Severity.LOW
++    hot = _one(f, exploit_known=["AP-1"])
++    assert hot.level is Severity.HIGH and "R2b-known-exploited-floor" in [h.rule_id for h in hot.rules]
++
++
++def test_rule_crown_jewel_floor():
++    # CVSS 7.5 on a critical asset that is only locally reachable: the weighted score
++    # alone is Medium (7.5 x 1.0 x 0.5 = 3.75); R3 lifts it to High. (R5's cap
++    # exempts critical assets, so it does not undo that.)
++    inv = AssetInventory([Asset("vault.corp", "critical", "local")])
++    f = _f(host="vault.corp", vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
++           cwe="CWE-1104", title="Outdated Software")
++    it = _one(f, inv)
++    assert it.risk_score == 3.75 and it.score_level is Severity.MEDIUM
++    assert it.level is Severity.HIGH and [h.rule_id for h in it.rules] == ["R3-crown-jewel"]
++
++
++def test_rule_cap_wins_over_floors_when_listed_last():
++    inv = AssetInventory([Asset("kiosk.lab", "medium", "local")])
++    it = _one(_f(host="kiosk.lab", vector=SQLI), inv, exploit_known=["AP-1"])
++    assert it.level is Severity.MEDIUM                  # R5 cap is last in DEFAULT_RULES
++
++
++def test_custom_rules_and_no_rules():
++    assert _one(_f(), rules=()).level is Severity.HIGH                 # weighted score only
++    always_low = Rule("X", "demote everything", lambda c: True, "cap", Severity.LOW)
++    it = _one(_f(), rules=(*DEFAULT_RULES, always_low))
++    assert it.level is Severity.LOW and it.rules[-1].rule_id == "X"
++    with pytest.raises(ValueError):
++        Rule("bad", "", lambda c: True, "explode").apply(Severity.LOW)
++
++
++# ------------------------------------------------------- assess / ranking ----
++
++def test_only_verified_assessed_by_default():
++    fs = [_f("V"), _f("S", status=Status.SUSPECTED)]
++    assert [i.finding_id for i in assess_findings(fs)] == ["V"]
++    assert {i.finding_id for i in assess_findings(fs, include_unverified=True)} == {"V", "S"}
++
++
++def test_ranking_is_deterministic_and_levels_first():
++    fs = [_f("C", host="app.corp", vector=XSS, cwe="CWE-79", title="XSS"),
++          _f("A", vector=SQLI),
++          _f("D", host="app.corp", vector=HEADERS, cwe="CWE-693", title="CSP"),
++          _f("B", host="x.example.com", vector=SQLI)]
++    first = assess_findings(fs)
++    assert [i.finding_id for i in first] == [i.finding_id for i in assess_findings(list(reversed(fs)))]
++    assert [i.rank for i in first] == [1, 2, 3, 4]
++    assert [i.finding_id for i in first][:2] == ["A", "B"]             # tie -> id order
++    assert first[-1].finding_id == "D"
++    assert summarize(first) == {"critical": 2, "high": 0, "medium": 1, "low": 1}
++
++
++def test_cvss_stored_fallback_and_mismatch_flag():
++    no_vec = _one(_f(vector="", score=7.5, cwe="CWE-200"))
++    assert no_vec.cvss_source == "stored" and no_vec.cvss_score == 7.5 and no_vec.cvss_version == ""
++    stale = _one(_f(vector=SQLI, score=9.1))                           # stored disagrees with vector
++    assert stale.cvss_source == "vector" and stale.cvss_score == 9.8 and stale.cvss_stored == 9.1
++    assert stale.cvss_mismatch and not _one(_f()).cvss_mismatch
++    bad_vec = _one(_f(vector="CVSS:3.1/garbage", score=5.0, cwe="CWE-1"))
++    assert bad_vec.cvss_source == "stored" and bad_vec.cvss_score == 5.0
++
++
++def test_v4_vector_finding():
++    it = _one(_f(vector=V4_ALL_HIGH, score=9.3))
++    assert it.cvss_version == "4.0" and it.cvss_score == 9.3
++
++
++def test_to_dict_is_json_safe():
++    it = _one(_f())
++    d = json.loads(json.dumps(it.to_dict()))
++    assert d["level"] == "critical" and d["rules"][0]["after"] == "critical" and d["rank"] == 1
++
++
++# ------------------------------------------------------ report integration ----
++
++def _meta():
++    return ReportMeta(run_id="r1", goal="g", targets=["shop.example.com"], profile="safe")
++
++
++def test_report_data_orders_by_risk_rank():
++    fs = [_f("LOW", host="sandbox.lab", vector=SQLI), _f("TOP", host="shop.example.com", vector=SQLI)]
++    inv = AssetInventory([Asset("sandbox.lab", "minimal", "internal")])
++    data = build_report_data(fs, _meta(), risk=assess_findings(fs, inv))
++    assert [f.id for f in data.findings] == ["TOP", "LOW"]
++    assert data.risk_counts["critical"] == 1 and data.priority_for(data.findings[0]) == "P1"
++    legacy = build_report_data(fs, _meta())                            # no risk -> unchanged behaviour
++    assert legacy.risk == {} and legacy.risk_counts == {}
++
++
++def test_builder_writes_risk_into_every_format(tmp_path):
++    fs = [_f("A"), _f("B", host="app.corp", vector=XSS, cwe="CWE-79", title="Reflected XSS")]
++    res = ReportBuilder(tmp_path, assets=AssetInventory()).build(fs, _meta(), formats=["json", "md", "html"])
++    assert all(r["ok"] for r in res.values()), res
++    doc = json.loads((tmp_path / "report-r1-technical.json").read_text())
++    assert doc["summary"]["by_risk"]["critical"] == 1
++    top = doc["findings"][0]
++    assert top["id"] == "A" and top["risk"]["risk_score"] == 7.84 and top["priority"] == "P1"
++    md = (tmp_path / "report-r1-technical.md").read_text()
++    assert "Risk ranking" in md and "R1-critical-class-internet" in md
++    html = (tmp_path / "report-r1-technical.html").read_text()
++    assert "risk 7.84" in html and "R1-critical-class-internet" in html
++
++
++def test_to_markdown_without_risk_is_unchanged():
++    md = renderers.to_markdown(build_report_data([_f()], _meta()))
++    assert "| # | Priority | Severity | CVSS |" in md and "Risk ranking" not in md
++
++
++# ----------------------------------------------------------------- config ----
++
++def test_risk_config_section(tmp_path):
++    cfg = tmp_path / "config.toml"
++    cfg.write_text('[risk]\nassets_file = "assets.toml"\ndefault_criticality = "high"\n')
++    c = load_config(cfg)
++    assert c.risk.assets_file == "assets.toml" and c.risk.default_criticality == "high"
++    assert load_config(None).risk.assets_file == ""
++    cfg.write_text("[risk]\nbogus = 1\n")
++    with pytest.raises(ConfigError):
++        load_config(cfg)

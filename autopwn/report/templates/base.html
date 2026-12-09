@@ -69,14 +69,21 @@
   {% endif %}
 
   <table>
-    <thead><tr><th>#</th><th>Pri</th><th>Severity</th><th>CVSS</th><th>Finding</th><th>Location</th></tr></thead>
+    <thead><tr><th>#</th><th>Pri</th><th>{{ 'Risk' if data.risk else 'Severity' }}</th>{% if data.risk %}<th>Score</th>{% endif %}<th>CVSS</th><th>Finding</th><th>Location</th></tr></thead>
     <tbody>
     {% for f in data.findings %}
+      {% set r = data.risk.get(f.id) %}
       <tr>
         <td>{{ loop.index }}</td>
-        <td>{{ f | priority }}</td>
+        <td>{{ data.priority_for(f) }}</td>
+        {% if r %}
+        <td><span class="badge sev-{{ r.level.value }}">{{ r.level.value }}</span></td>
+        <td>{{ r.risk_score }}</td>
+        <td>{{ r.cvss_score }}</td>
+        {% else %}
         <td><span class="badge sev-{{ f.severity.rating.value }}">{{ f.severity.rating.value }}</span></td>
         <td>{{ f.severity.cvss_score }}</td>
+        {% endif %}
         <td>{{ f.title }}</td>
         <td>{{ f.target.url or f.target.host }}{% if f.target.param %} (<code>{{ f.target.param }}</code>){% endif %}</td>
       </tr>
@@ -86,11 +93,21 @@
 
   <h2>Findings</h2>
   {% for f in data.findings %}
+  {% set r = data.risk.get(f.id) %}
   <div class="finding">
     <div class="top">
       <h3>{{ loop.index }}. {{ f.title }}</h3>
+      {% if r %}
+      <span class="badge sev-{{ r.level.value }}">{{ r.level.value }} · risk {{ r.risk_score }} · CVSS {{ r.cvss_score }} · {{ r.priority }}</span>
+      {% else %}
       <span class="badge sev-{{ f.severity.rating.value }}">{{ f.severity.rating.value }} · CVSS {{ f.severity.cvss_score }} · {{ f | priority }}</span>
+      {% endif %}
     </div>
+    {% if r %}
+    <div class="kv"><b>Risk:</b> CVSS {{ r.cvss_score }}{% if r.cvss_version %} (v{{ r.cvss_version }}){% endif %} × {{ r.criticality_factor }} ({{ r.criticality }} asset) × {{ r.exposure_factor }} ({{ r.exposure }}) = <b>{{ r.risk_score }}</b>
+      {% for h in r.rules %}<br><b>Rule:</b> {{ h.rule_id }} — {{ h.before.value }} → {{ h.after.value }}{% endfor %}
+      {% if r.cvss_mismatch %}<br><span class="note">Stored CVSS {{ r.cvss_stored }} differs from its vector; scored from the vector.</span>{% endif %}</div>
+    {% endif %}
     <div class="kv"><b>Target:</b> {{ f.target.url or f.target.host }}{% if f.target.param %} · param <code>{{ f.target.param }}</code>{% endif %}</div>
     <div class="kv"><b>Mapping:</b> {{ f.owasp }}{% if f.cwe %} · {{ f.cwe }}{% endif %} &nbsp; <b>Confidence:</b> {{ '%.0f' | format(f.confidence * 100) }}%</div>
     {% if f.severity.cvss_vector %}<div class="kv"><b>CVSS:</b> <code>{{ f.severity.cvss_vector }}</code></div>{% endif %}

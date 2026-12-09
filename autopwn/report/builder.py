@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..core.findings import Finding
+from ..risk import AssetInventory, assess_findings
 from . import renderers
 from .model import ReportMeta, build_report_data
 
@@ -14,6 +15,7 @@ _EXT = {"json": "json", "markdown": "md", "md": "md", "html": "html", "pdf": "pd
 @dataclass
 class ReportBuilder:
     out_dir: Path
+    assets: AssetInventory | None = None        # Stage-7 asset context (None -> defaults)
 
     def __post_init__(self):
         self.out_dir = Path(self.out_dir)
@@ -29,7 +31,9 @@ class ReportBuilder:
         suspected_count: int = 0,
         basename: str | None = None,
     ) -> dict[str, dict]:
-        data = build_report_data(findings, meta, style=style, suspected_count=suspected_count)
+        risk = assess_findings(findings, self.assets)          # Stage 7: score, prioritize, rank
+        data = build_report_data(findings, meta, style=style, suspected_count=suspected_count,
+                                 risk=risk)
         base = basename or f"report-{meta.run_id or 'autopwn'}-{style}"
         results: dict[str, dict] = {}
 

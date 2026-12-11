@@ -73,6 +73,13 @@ class Finding:
     remediation: str = ""              # 🔵 how to fix it
     confidence: float = 0.0
     status: Status = Status.SUSPECTED
+    # Stage 5 normalization: the same issue seen by several sources is one finding
+    cves: list[str] = field(default_factory=list)
+    cpe: str = ""
+    port: int | None = None
+    sources: list[str] = field(default_factory=list)
+    fingerprint: str = ""
+    known_exploited: bool = False
 
     def __post_init__(self):
         if isinstance(self.status, str):
@@ -95,7 +102,10 @@ class Finding:
             owasp=d.get("owasp", ""), cwe=d.get("cwe", ""),
             evidence=Evidence(**(d.get("evidence") or {})), safe_poc=d.get("safe_poc", ""),
             detection_guidance=d.get("detection_guidance", ""), remediation=d.get("remediation", ""),
-            confidence=d.get("confidence", 0.0), status=d.get("status", "suspected"))
+            confidence=d.get("confidence", 0.0), status=d.get("status", "suspected"),
+            cves=list(d.get("cves") or []), cpe=d.get("cpe", ""), port=d.get("port"),
+            sources=list(d.get("sources") or []), fingerprint=d.get("fingerprint", ""),
+            known_exploited=bool(d.get("known_exploited", False)))
 
     @property
     def is_reportable(self) -> bool:

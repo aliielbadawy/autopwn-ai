@@ -191,6 +191,12 @@ falls back to built-in Python checks when they are not:
 | `content_discovery` | ffuf | sensitive paths from a short built-in list |
 | `template_scan` | nuclei | known CVEs, exposures, misconfigurations → findings |
 | `network_scan` | nmap → naabu → Python | open ports and service versions |
+| `host_discovery` | Python / Scapy / nmap `-sn` | live hosts in hosts and CIDR ranges (TCP, ICMP, ARP) |
+| `port_scan` | nmap `-sT/-sS -sV` → Python | ports, service fingerprints, CPEs, banners, safe NSE config scripts |
+| `vuln_scan` | built-in rules | version → CVE matching and configuration checks over `port_scan` results |
+| `greenbone_scan` / `greenbone_results` / `greenbone_import` | Greenbone/OpenVAS (gvmd) | OpenVAS results, safe config only, in-scope hosts only |
+
+The network flow (stages 2–7) is described in [PIPELINE.md](PIPELINE.md).
 
 Everything runs rate-limited and time-boxed. nuclei runs in safe mode: DoS,
 fuzzing, brute-force, RCE, LFI, upload and takeover templates are excluded. By

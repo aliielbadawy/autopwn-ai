@@ -325,12 +325,19 @@ AutoPwn AI/
 │   │   ├── runner.py       # safe subprocess runner (allowlist, argv-only)
 │   │   ├── scanners.py     # agent tools over httpx/subfinder/dnsx/gau/katana/ffuf/nuclei
 │   │   ├── installer.py    # `autopwnai tools`: official releases, SHA-256 verified, no root
+│   │   ├── discovery.py    # Stage 2: live hosts (TCP / ICMP / ARP, CIDR iteration, per-address scope)
+│   │   ├── portscan.py     # Stage 3: connect/SYN, -sV fingerprints + CPE, banner grabbing, safe NSE
+│   │   └── nmap_xml.py     # nmap XML parser
 │   │   └── target_model.py # per-host attack-surface picture
 │   ├── detect/             # detection + safe verification
 │   │   ├── signatures.py   # VULN_CLASSES (CVSS table) + signatures
 │   │   ├── verify.py       # safe-verification engine (the FP filter)
-│   │   ├── pipeline.py     # dedup → CVSS → suspected→verified
+│   │   ├── pipeline.py     # normalize + dedup (Stage 5) → CVSS → suspected→verified
+│   │   ├── vulnscan.py     # Stage 4: version→CVE rules + configuration checks
+│   │   ├── greenbone.py    # Stage 4: Greenbone/OpenVAS over GMP + report import
 │   │   └── coverage.py     # "coverage-complete" signal
+│   ├── normalize/          # Stage 5: CPE 2.3, version ranges, fingerprints, correlation rules
+│   ├── risk/               # Stage 7: CVSS v3.1/v4.0, weighted risk, prioritization rules
 │   ├── report/             # JSON/Markdown/HTML/PDF, technical/executive styles
 │   ├── memory/             # long-term: target facts, finding history, episodes, brief
 │   ├── eval/               # benchmark harness + metrics + graders

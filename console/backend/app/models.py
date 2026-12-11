@@ -1,7 +1,7 @@
 """SQLAlchemy Core table definitions. All queries are built from these objects,
 so every value reaches the database as a bound parameter."""
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, MetaData, Numeric, Table, Text
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import ARRAY, UUID
 
 md = MetaData()
 _id = lambda: Column("id", UUID(as_uuid=True), primary_key=True)
@@ -24,6 +24,8 @@ findings = Table(
     Column("cvss", Numeric(3, 1)), Column("severity", Text), Column("status", Text),
     Column("detection", Text), Column("remediation", Text),
     Column("created_at", DateTime(timezone=True)), Column("updated_at", DateTime(timezone=True)),
+    # schema_normalize.sql (Stage 5)
+    Column("fingerprint", Text), Column("cves", ARRAY(Text)), Column("cpe", Text), Column("sources", ARRAY(Text)),
 )
 
 from sqlalchemy import Integer  # noqa: E402

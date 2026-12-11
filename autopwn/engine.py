@@ -40,6 +40,7 @@ from .llm.tokens import context_window, make_counter
 from .mcp import PRESETS, MCPManager, MCPServerConfig
 from .memory import KnowledgeBase, MemoryCompactor, TargetMemory, register_memory_tools
 from .memory.brief import long_term_brief
+from .normalize import HostAliases
 from .recon import TargetModel, register_recon_tools
 from .recon.scanners import register_scanner_tools
 from .report import ReportBuilder, ReportMeta, register_report_tools
@@ -133,8 +134,9 @@ class EngineSession:
         self.transcript = Transcript(ctx.run_dir / TRANSCRIPT_FILE)
 
         self.target_model = TargetModel(ctx)
-        self.pipeline = FindingsPipeline(ctx)
-        self.verifier = SafeVerifier()
+        self.aliases = HostAliases()
+        self.pipeline = FindingsPipeline(ctx, aliases=self.aliases)
+        self.verifier = SafeVerifier(guard=lambda: self.registry.guard, vault=self.vault)
         self.coverage = CoverageTracker()
         self.memory = TargetMemory.open(memory_path)
         self.kb = KnowledgeBase()
@@ -143,7 +145,7 @@ class EngineSession:
         self.registry = ToolRegistry()
         register_builtins(self.registry, self.planner)
         register_recon_tools(self.registry, ctx=ctx, vault=self.vault, redactor=self.redactor,
-                             target_model=self.target_model)
+                             target_model=self.target_model, aliases=self.aliases, scan_config=cfg.scan)
         register_scanner_tools(self.registry, ctx=ctx, vault=self.vault, redactor=self.redactor,
                                target_model=self.target_model, pipeline=self.pipeline)
         self._browser: BrowserEngine | None = None
@@ -151,7 +153,8 @@ class EngineSession:
                                target_model=self.target_model, redactor=self.redactor)
         register_detection_tools(self.registry, ctx=ctx, pipeline=self.pipeline,
                                  verifier=self.verifier, coverage=self.coverage,
-                                 target_model=self.target_model, redactor=self.redactor)
+                                 target_model=self.target_model, redactor=self.redactor,
+                                 scan_config=cfg.scan)
         self.assets = self._load_assets()
         register_report_tools(self.registry, ctx=ctx, pipeline=self.pipeline, assets=self.assets)
         register_memory_tools(self.registry, ctx=ctx, memory=self.memory, kb=self.kb)

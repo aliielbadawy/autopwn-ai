@@ -96,6 +96,17 @@ class RiskConfig:
 
 
 @dataclass
+class ScanConfig:
+    """Stages 2-4: discovery limits, CVE rules and Greenbone/OpenVAS."""
+    max_hosts: int = 1024                  # cap on addresses one discovery call may expand to
+    discovery_methods: list[str] = field(default_factory=lambda: ["tcp", "icmp"])   # tcp icmp arp nmap
+    rules_file: str = ""                   # extra version->CVE rules (.json, same shape as the bundled file)
+    greenbone_socket: str = "/run/gvmd/gvmd.sock"
+    greenbone_host: str = ""               # gvmd over TLS instead of the unix socket
+    greenbone_port: int = 9390
+
+
+@dataclass
 class LoggingConfig:
     level: str = "info"                    # debug | info | warning | error
     json: bool = True                      # write events.jsonl (structured)
@@ -109,6 +120,7 @@ class Config:
     scope: ScopeConfig = field(default_factory=ScopeConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     risk: RiskConfig = field(default_factory=RiskConfig)
+    scan: ScanConfig = field(default_factory=ScanConfig)
     profiles: dict[str, ProfileConfig] = field(default_factory=dict)
     # MCP servers declared in config.toml as [[mcp.servers]] tables
     # (name, command, args, env, trusted, enabled). Merged with the app's own list.
@@ -180,6 +192,7 @@ def load_config(explicit: str | os.PathLike | None = None) -> Config:
         scope=_coerce(ScopeConfig, raw.get("scope", {}), _where="scope"),
         logging=_coerce(LoggingConfig, raw.get("logging", {}), _where="logging"),
         risk=_coerce(RiskConfig, raw.get("risk", {}), _where="risk"),
+        scan=_coerce(ScanConfig, raw.get("scan", {}), _where="scan"),
         profiles={},
         source=path,
     )

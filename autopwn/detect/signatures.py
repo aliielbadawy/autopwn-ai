@@ -125,6 +125,27 @@ VULN_CLASSES: dict[str, VulnClass] = {
         "Browser CSP reports (block-all-mixed-content / upgrade-insecure-requests); crawl for http:// "
         "subresources on https pages.",
         "Load every subresource over HTTPS; add upgrade-insecure-requests to the CSP."),
+    "known_vulnerability": VulnClass(
+        "known_vulnerability", "Known Vulnerability (CVE)", 7.5, "",
+        "A06:2021-Vulnerable and Outdated Components", "CWE-1395",
+        "Keep a software inventory (CPE) per asset and alert when a deployed version enters a "
+        "published CVE range; watch for the exploit signatures vendors publish for the CVE.",
+        "Upgrade to a fixed release or apply the vendor patch named in the CVE advisory; if that "
+        "is not possible yet, restrict network access to the service and apply the vendor's "
+        "documented mitigation."),
+    "insecure_configuration": VulnClass(
+        "insecure_configuration", "Insecure Service Configuration", 5.3, "",
+        "A05:2021-Security Misconfiguration", "CWE-16",
+        "Baseline each service's configuration (CIS benchmarks) and alert on drift with "
+        "scheduled, read-only configuration scans.",
+        "Apply the hardened setting named in the finding and re-run the configuration check "
+        "to confirm it."),
+    "scanner_finding": VulnClass(
+        "scanner_finding", "Vulnerability Scanner Finding", 5.0, "",
+        "A06:2021-Vulnerable and Outdated Components", "CWE-1035",
+        "Schedule the same authenticated/unauthenticated scan and alert on new or reopened "
+        "results; feed the scanner's NVT/OID into SIEM correlation.",
+        "Apply the fix in the scanner's solution text; re-scan to confirm."),
     "template_finding": VulnClass(
         "template_finding", "Template-detected issue", 5.3, "",
         "A05:2021-Security Misconfiguration", "CWE-1035",
@@ -211,7 +232,8 @@ VULN_CLASSES: dict[str, VulnClass] = {
 DOMAIN_CLASSES: dict[str, list[str]] = {
     "web": ["sqli", "xss_reflected", "security_misconfig", "sensitive_file",
             "cookie_flags", "open_redirect"],
-    "network": ["exposed_service", "cleartext_service", "outdated_software"],
+    "network": ["exposed_service", "cleartext_service", "outdated_software",
+                "known_vulnerability", "insecure_configuration"],
     "server": ["weak_tls", "security_misconfig", "exposed_panel", "outdated_software"],
     "mobile": ["mobile_secret", "mobile_cleartext", "mobile_exported",
                "mobile_weak_crypto", "mobile_debuggable"],

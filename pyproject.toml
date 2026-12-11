@@ -36,6 +36,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5"]
 pdf = ["weasyprint>=60"]
+discovery = ["scapy>=2.5"]        # ICMP/ARP host discovery as root without nmap
+greenbone = ["python-gvm>=24.1"]  # drive a Greenbone/OpenVAS gvmd over GMP
 
 [project.urls]
 Homepage = "https://github.com/AshrafMostafaNmap/autopwn-ai"
@@ -46,7 +48,7 @@ Issues = "https://github.com/AshrafMostafaNmap/autopwn-ai/issues"
 version = { attr = "autopwn.__version__" }
 
 [tool.setuptools.package-data]
-autopwn = ["report/templates/*.html", "playbooks/*.md", "tui/*.tcss", "recon/wordlists/*.txt"]
+autopwn = ["report/templates/*.html", "playbooks/*.md", "tui/*.tcss", "recon/wordlists/*.txt", "detect/data/*.json"]
 
 [project.scripts]
 autopwnai = "autopwn.cli:main"

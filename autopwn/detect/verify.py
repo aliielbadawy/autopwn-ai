@@ -2,7 +2,14 @@
 
 Methods: direct (the artifact is the proof), reflection (marker reflected
 unencoded), boolean (true/false differential), time (one bounded delay),
-protocol (read-only unauthenticated hello), manual (left suspected).
+protocol (read-only unauthenticated hello), template (re-run the one matching
+nuclei template, intrusive tags excluded), config (re-run the one read-only NSE
+script, or an anonymous FTP login with no listing), version (re-read the banner;
+verified only when an independent source agrees - Stage 5 corroboration),
+manual (left suspected).
+
+Stage 6 is scope-enforced: when the verifier has a scope guard, a candidate
+whose host is not in scope is never contacted.
 """
 from __future__ import annotations
 
@@ -18,10 +25,24 @@ from .model import Candidate, VerifyResult
 class SafeVerifier:
     """Runs non-destructive confirmations. Holds one HTTP client for the run."""
 
-    def __init__(self, *, timeout: float = 15.0, time_threshold: float = 3.0):
+    def __init__(self, *, timeout: float = 15.0, time_threshold: float = 3.0, guard=None, vault=None):
         self.timeout = timeout
         self.time_threshold = time_threshold
+        self.guard = guard                   # ScopeGuard (or a callable returning one)
+        self.vault = vault
         self._client = None
+
+    def _scope_refusal(self, c: Candidate) -> VerifyResult | None:
+        guard = self.guard() if callable(self.guard) else self.guard
+        if guard is None or c.method in ("direct", "manual"):
+            return None                      # those send nothing
+        target = c.url or c.host
+        if not target:
+            return VerifyResult(False, c.method, note="no target to verify against")
+        decision = guard.check_host(target)
+        if not decision.allowed:
+            return VerifyResult(False, c.method, note=f"not verified: {decision.reason}")
+        return None
 
     def _http(self):
         if self._client is None:
@@ -41,6 +62,9 @@ class SafeVerifier:
         return self._http().get(url)
 
     def verify(self, c: Candidate) -> VerifyResult:
+        refused = self._scope_refusal(c)
+        if refused is not None:
+            return refused
         try:
             fn = getattr(self, f"_verify_{c.method}", None)
             if fn is None:
@@ -132,6 +156,88 @@ class SafeVerifier:
                                 note=f"unauthenticated {c.vdata.get('service','service')} responded",
                                 response=_snippet(data, expect), steps=["read-only protocol hello, no auth"])
         return VerifyResult(False, "protocol", note="no unauthenticated response")
+
+    def _verify_template(self, c: Candidate) -> VerifyResult:
+        from ..recon.runner import available, run
+        from ..recon.scanners import NUCLEI_EXCLUDED_TAGS, RATE, _jsonl
+        template, target = c.key, c.url or c.host
+        if not template or not target:
+            return VerifyResult(False, "template", note="no template id or target to re-check")
+        if not available("nuclei"):
+            # the scan's own match stands as the proof when the re-check cannot run
+            return VerifyResult(True, "template", note=(c.note or "nuclei match") + " (not re-checked: nuclei missing)",
+                                request=c.evidence_request, response=c.evidence_response,
+                                steps=c.steps or ["nuclei template matched at scan time"])
+        res = run("nuclei", ["-id", template, "-u", target, "-jsonl", "-silent", "-nc", "-duc", "-rl", RATE,
+                             "-timeout", "10", "-etags", NUCLEI_EXCLUDED_TAGS], timeout=180, vault=self.vault)
+        rows = [r for r in _jsonl(res.stdout) if str(r.get("template-id")) == template]
+        if rows:
+            return VerifyResult(True, "template", note=f"nuclei template {template} matched again on re-check",
+                                request=c.evidence_request, response=c.evidence_response,
+                                steps=[*(c.steps or []), f"re-ran only {template} against {target}: matched"])
+        return VerifyResult(False, "template", note=f"template {template} did not match on re-check")
+
+    def _verify_config(self, c: Candidate) -> VerifyResult:
+        import re
+
+        from ..recon import nmap_xml
+        from ..recon.runner import available, run
+        script, port = c.vdata.get("script", ""), int(c.vdata.get("port") or 0)
+        pattern = c.vdata.get("pattern", "")
+        if not script or not port or not pattern:
+            return VerifyResult(False, "config", note="no configuration check to repeat")
+        if available("nmap"):
+            res = run("nmap", ["-sT", "-Pn", "-n", "-p", str(port), "--script", script, "-oX", "-", c.host],
+                      timeout=180, vault=self.vault)
+            outputs = [svc.scripts.get(script, "") for h in nmap_xml.parse(res.stdout) for svc in h.services]
+            hit = next((o for o in outputs if re.search(pattern, o, re.I)), "")
+            if hit:
+                return VerifyResult(True, "config", note=f"{script} re-check confirmed the setting",
+                                    response=hit[:600],
+                                    steps=[f"nmap --script {script} -p {port} (safe category)", "same result"])
+            return VerifyResult(False, "config", note=f"{script} re-check did not reproduce it")
+        if script == "ftp-anon":
+            return self._ftp_anonymous(c.host, port)
+        return VerifyResult(False, "config", note="nmap is needed to repeat this configuration check")
+
+    def _ftp_anonymous(self, host: str, port: int) -> VerifyResult:
+        import ftplib
+        ftp = ftplib.FTP()
+        try:
+            ftp.connect(host, port, timeout=self.timeout)
+            reply = ftp.login("anonymous", "autopwn@example.invalid")     # no listing, no transfer
+        except ftplib.error_perm as e:
+            return VerifyResult(False, "config", note=f"anonymous login refused: {e}")
+        except OSError as e:
+            return VerifyResult(False, "config", note=f"connect failed: {e}")
+        finally:
+            try:
+                ftp.quit()
+            except Exception:
+                ftp.close()
+        return VerifyResult(True, "config", note="anonymous FTP login accepted (nothing listed or read)",
+                            response=str(reply)[:200], steps=["USER anonymous", "login accepted", "QUIT"])
+
+    def _verify_version(self, c: Candidate) -> VerifyResult:
+        from ..recon.portscan import fingerprint_banner, grab_banner
+        if not c.vdata.get("corroborated"):
+            return VerifyResult(False, "version",
+                                note="version match only — needs an independent scanner to agree "
+                                     "(distributions backport fixes without changing the banner)")
+        port = int(c.vdata.get("port") or c.port or 0)
+        if port:
+            banner = grab_banner(c.host, port)
+            expected = str(c.vdata.get("version") or "")
+            if banner and expected:
+                product, version = fingerprint_banner(banner)
+                if version and version != expected:
+                    return VerifyResult(False, "version",
+                                        note=f"service now reports {product} {version}; re-scan before reporting")
+        return VerifyResult(True, "version",
+                            note="independent sources agree on the CVE and the service still reports "
+                                 "the affected version",
+                            response=c.evidence_response,
+                            steps=[*(c.steps or []), "corroborated by an independent scanner", "banner re-read"])
 
     def close(self) -> None:
         if self._client is not None:

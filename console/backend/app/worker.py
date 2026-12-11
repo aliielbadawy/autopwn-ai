@@ -6,7 +6,7 @@ import logging
 import time
 from pathlib import Path
 
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import func, insert, or_, select, update
 
 from . import analytics, ingest, runner, scope
 from .config import EngineSettings
@@ -37,16 +37,27 @@ def finish(job_id, **values):
 
 
 def import_findings(job, since: float, home: str) -> int:
+    """Stage 5 in the console: one row per (owner, fingerprint). A re-import or the same
+    issue from another source updates that row (sources and CVEs are merged)."""
     n = 0
     with engine().begin() as c:
         for f in ingest.load_findings(home, since):
-            dup = c.execute(select(findings.c.id).where(findings.c.owner_id == job["owner_id"],
-                                                        findings.c.target == f["target"],
-                                                        findings.c.title == f["title"])).first()
-            if not dup:
-                c.execute(insert(findings).values(**f, owner_id=job["owner_id"],
-                                                  severity=analytics.classify(f["cvss"])))
-                n += 1
+            dup = c.execute(select(findings.c.id, findings.c.sources, findings.c.cves)
+                            .where(findings.c.owner_id == job["owner_id"],
+                                   or_(findings.c.fingerprint == f["fingerprint"],
+                                       (findings.c.fingerprint.is_(None)
+                                        & (findings.c.target == f["target"])
+                                        & (findings.c.title == f["title"]))))).first()
+            if dup:
+                c.execute(update(findings).where(findings.c.id == dup.id).values(
+                    fingerprint=f["fingerprint"],
+                    sources=sorted(set(dup.sources or []) | set(f["sources"])),
+                    cves=sorted(set(dup.cves or []) | set(f["cves"])),
+                    updated_at=func.now()))
+                continue
+            c.execute(insert(findings).values(**f, owner_id=job["owner_id"],
+                                              severity=analytics.classify(f["cvss"])))
+            n += 1
     return n
 
 

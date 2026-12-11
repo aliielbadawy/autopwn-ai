@@ -310,8 +310,10 @@ def register_scanner_tools(registry: ToolRegistry, *, ctx=None, vault=None, reda
             resp = redactor.scrub(str(r.get("response") or "")[:2000]) if redactor else ""
             detail = f" ({', '.join(matchers)})" if matchers else ""
             pipeline.add(Candidate(
-                "template_finding", host=host_of(matched), url=matched if "://" in matched else "",
-                confidence=0.85, method="direct", key=template, title=name,
+                "known_vulnerability" if cls.get("cve-id") else "template_finding",
+                host=host_of(matched), url=matched if "://" in matched else "",
+                confidence=0.85, method="template", key=template, title=name, source="nuclei",
+                cves=list(cls.get("cve-id") or []), cvss_vector=str(cls.get("cvss-metrics") or ""),
                 cvss=float((cls.get("cvss-score") or NUCLEI_CVSS.get(sev, 0.0)) or 0.0),
                 cwe=(cwe[0] if isinstance(cwe, list) and cwe else str(cwe or "")).upper(),
                 description=str(info.get("description") or "")[:1000],

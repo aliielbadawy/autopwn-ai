@@ -43,3 +43,15 @@ def test_summarize():
 def test_rate_limiter():
     r = RateLimiter()
     assert all(r.hit("k", 3, 60) for _ in range(3)) and not r.hit("k", 3, 60)
+
+
+def test_ingest_carries_stage5_fingerprint():
+    from app.ingest import parse_findings
+    fp = "0123456789abcdef01234567"
+    out = parse_findings({"findings": [
+        {"title": "OpenSSH regreSSHion", "target": {"host": "10.0.5.7"}, "fingerprint": fp,
+         "cves": ["cve-2024-6387", "junk"], "sources": ["openvas", "version-rules"], "cvss": 8.1},
+        {"title": "No fingerprint", "host": "a.lab", "fingerprint": "'; DROP TABLE findings; --"}]})
+    assert out[0]["fingerprint"] == fp and out[0]["cves"] == ["CVE-2024-6387"]
+    assert out[0]["sources"] == ["openvas", "version-rules"]
+    assert len(out[1]["fingerprint"]) == 24 and out[1]["fingerprint"].isalnum()     # hostile value replaced

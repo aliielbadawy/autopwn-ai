@@ -47,6 +47,18 @@ authorized_ack = false                   # set true only when you are authorized
 assets_file = ""
 default_criticality = "medium"           # critical | high | medium | low | minimal
 
+[scan]
+# Stages 2-4. Discovery expands CIDR ranges address by address; every address
+# must be in scope and one call never expands past max_hosts.
+max_hosts = 1024
+discovery_methods = ["tcp", "icmp"]      # tcp | icmp | arp | nmap  (icmp/arp need root or nmap)
+rules_file = ""                          # your own version -> CVE rules (.json), added to the bundled set
+# Greenbone / OpenVAS (optional: pip install 'autopwn-ai[greenbone]'). Credentials
+# come from GVM_USERNAME / GVM_PASSWORD, never from this file.
+greenbone_socket = "/run/gvmd/gvmd.sock"
+greenbone_host = ""                      # set to use gvmd over TLS instead of the socket
+greenbone_port = 9390
+
 [logging]
 level = "info"                           # debug | info | warning | error
 json = true                              # write runs/<id>/events.jsonl

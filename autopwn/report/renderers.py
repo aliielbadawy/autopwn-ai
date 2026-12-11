@@ -98,6 +98,10 @@ def to_markdown(data: ReportData) -> str:
                          f"scored from the vector ({r.cvss_score}).")
         L.append(f"- **Target:** {f.target.url or f.target.host}"
                  + (f" · param `{f.target.param}`" if f.target.param else ""))
+        if f.cves:
+            L.append(f"- **CVE:** {', '.join(f.cves)}" + (" · known exploited" if f.known_exploited else ""))
+        if len(f.sources) > 1:
+            L.append(f"- **Confirmed by:** {', '.join(f.sources)}")
         meta_bits = [b for b in (f.owasp, f.cwe) if b]
         if meta_bits:
             L.append(f"- **Mapping:** {' · '.join(meta_bits)}")

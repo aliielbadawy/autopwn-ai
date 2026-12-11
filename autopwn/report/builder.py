@@ -31,7 +31,10 @@ class ReportBuilder:
         suspected_count: int = 0,
         basename: str | None = None,
     ) -> dict[str, dict]:
-        risk = assess_findings(findings, self.assets)          # Stage 7: score, prioritize, rank
+        # Stage 7: score, prioritize, rank. Findings flagged known-exploited (e.g. CISA KEV,
+        # from the CVE rules or a scanner) trigger rule R2.
+        risk = assess_findings(findings, self.assets,
+                               exploit_known=[f.id for f in findings if f.known_exploited])
         data = build_report_data(findings, meta, style=style, suspected_count=suspected_count,
                                  risk=risk)
         base = basename or f"report-{meta.run_id or 'autopwn'}-{style}"

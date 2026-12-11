@@ -36,6 +36,18 @@ def _ip(value: str):
         return None
 
 
+def network_of(value: str):
+    """The ip_network for a CIDR range like 10.0.5.0/24 (None for a host, URL or /32)."""
+    v = (value or "").strip()
+    if "/" not in v or "://" in v:
+        return None
+    try:
+        net = ipaddress.ip_network(v, strict=False)
+    except ValueError:
+        return None
+    return net if net.num_addresses > 1 else None
+
+
 def matches(host: str, entry: str) -> bool:
     entry = entry.strip().lower()
     if not host or not entry:
@@ -76,7 +88,28 @@ class ScopeGuard:
                  authorized: Callable[[], bool]):
         self._in, self._out, self._auth = in_scope, out_of_scope, authorized
 
+    def check_network(self, net) -> ScopeDecision:
+        """A CIDR range is in scope only when an in-scope range covers ALL of it.
+        Out-of-scope addresses inside it are skipped per address by the tools
+        that expand ranges (recon/discovery.py)."""
+        scope = self._in()
+        if not scope:
+            return ScopeDecision(False, "no targets are in scope yet — the operator must set them (/scope)")
+        for e in self._out():
+            o = network_of(e) or (ipaddress.ip_network(e.strip(), strict=False) if _ip(e.strip()) else None)
+            if o is not None and o.version == net.version and net.subnet_of(o):
+                return ScopeDecision(False, f"{net} is explicitly OUT of scope")
+        for e in scope:
+            i = network_of(e)
+            if i is not None and i.version == net.version and net.subnet_of(i):
+                return ScopeDecision(True)
+        return ScopeDecision(False, f"range {net} is not fully inside an in-scope range "
+                                    f"(in scope: {', '.join(scope)})")
+
     def check_host(self, value: str) -> ScopeDecision:
+        net = network_of(value)
+        if net is not None:
+            return self.check_network(net)
         host = host_of(value)
         if not host:
             return ScopeDecision(False, f"'{value}' is not a valid host or URL")
